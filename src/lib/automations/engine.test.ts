@@ -22,7 +22,7 @@ const h = vi.hoisted(() => ({
     automations: [] as Record<string, unknown>[],
     steps: [] as Record<string, unknown>[],
     fromCalls: [] as string[],
-    updateCalls: [] as { table: string; filters: [string, string, unknown][] }[],
+    updateCalls: [] as { table: string; payload?: unknown; filters: [string, string, unknown][] }[],
     upsertCalls: [] as { table: string; payload: unknown }[],
     logInserts: [] as Record<string, unknown>[],
     logUpdates: [] as Record<string, unknown>[],
@@ -96,6 +96,10 @@ vi.mock("./admin-client", () => {
       return { data: state.owned, error: null };
     }
     if (table === "conversations") {
+      if (type === "update") {
+        state.updateCalls.push({ table, payload: ops.payload, filters: ops.filters });
+        return { data: null, error: null };
+      }
       return { data: state.ownedConversation, error: null };
     }
     if (table === "custom_fields") {
@@ -1190,6 +1194,113 @@ describe("handover_to_ai action", () => {
         forceAiReply: true,
       }),
     );
+
+    // Verify conversation ai_reply_count was reset to 0
+    const convUpdate = h.state.updateCalls.find((c) => c.table === "conversations");
+    expect(convUpdate?.payload).toMatchObject({
+      ai_reply_count: 0,
+      ai_autoreply_disabled: false,
+    });
+  });
+
+  it("resolves button title from send_buttons step when message_text is empty and maps service", async () => {
+    const convId = "conv-resolve-btn";
+    const contactId = "contact-btn";
+    const autoId = "auto-btn";
+    h.state.ownedConversation = { id: convId };
+    h.state.owned = { id: contactId };
+    h.state.pending = [];
+    h.state.updateCalls = [];
+    h.dispatchInboundToAiReply.mockClear();
+
+    h.loadAiConfig.mockResolvedValue({
+      isActive: true,
+      autoReplyEnabled: true,
+      businessProfile: {
+        businessName: "OPSIYS",
+        services: [
+          { id: "srv-seo", name: "SEO & Digital Marketing", keywords: [] },
+          { id: "srv-general-inquiry", name: "General Consultation", keywords: [] },
+        ],
+      },
+    });
+
+    h.state.automations = [
+      {
+        id: autoId,
+        account_id: ACCOUNT,
+        user_id: "user-1",
+        is_active: true,
+        trigger_type: "keyword_match",
+        trigger_config: { keywords: ["hi"], match_type: "contains" },
+      },
+    ];
+    h.state.steps = [
+      {
+        id: "s1",
+        automation_id: autoId,
+        position: 0,
+        parent_step_id: null,
+        branch: null,
+        step_type: "send_buttons",
+        step_config: {
+          kind: "buttons",
+          body: "Select a service:",
+          buttons: [
+            { id: "btn_1", title: "AI & Automation" },
+            { id: "btn_2", title: "Marketing & SEO" },
+          ],
+        },
+      },
+      {
+        id: "s2",
+        automation_id: autoId,
+        position: 1,
+        parent_step_id: null,
+        branch: null,
+        step_type: "handover_to_ai",
+        step_config: { instruction: "Guide through qualified options" },
+      },
+    ];
+
+    // Trigger welcome automation
+    await runAutomationsForTrigger({
+      accountId: ACCOUNT,
+      triggerType: "keyword_match",
+      contactId,
+      context: { message_text: "hi", conversation_id: convId },
+    });
+    expect(h.state.pending).toHaveLength(1);
+
+    // Customer taps btn_2 with empty message_text (exact production scenario)
+    const consumed = await resumeAwaitingReply({
+      accountId: ACCOUNT,
+      contactId,
+      context: {
+        message_text: "",
+        conversation_id: convId,
+        interactive_reply_id: "btn_2",
+      },
+    });
+
+    expect(consumed).toBe(true);
+
+    // Verify AI was dispatched with forceAiReply: true
+    expect(h.dispatchInboundToAiReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: ACCOUNT,
+        conversationId: convId,
+        contactId,
+        forceAiReply: true,
+      }),
+    );
+
+    // Verify conversation ai_reply_count was reset to 0
+    const convUpdate = h.state.updateCalls.find((c) => c.table === "conversations");
+    expect(convUpdate?.payload).toMatchObject({
+      ai_reply_count: 0,
+      ai_autoreply_disabled: false,
+    });
   });
 
   it("gracefully records failure and completes when AI is unconfigured without getting conversation stuck", async () => {

@@ -169,10 +169,20 @@ export function matchServiceFromCatalog(
   if (!text || services.length === 0) return null
   const lower = text.toLowerCase().trim()
 
-  // 0. Direct ID match
+  // 0. Direct or normalized ID match
+  const normalizeId = (id: string) =>
+    id.toLowerCase().replace(/^(btn[_-]|srv[_-]|service[_-]|opt[_-])+/g, '').replace(/[-_]/g, '')
+
+  const normalizedInputId = normalizeId(lower)
   for (const s of services) {
-    if (s.id && (s.id === text || s.id.toLowerCase() === lower)) {
-      return s
+    if (s.id) {
+      const sIdLower = s.id.toLowerCase()
+      if (s.id === text || sIdLower === lower) {
+        return s
+      }
+      if (normalizedInputId && normalizeId(sIdLower) === normalizedInputId) {
+        return s
+      }
     }
   }
 

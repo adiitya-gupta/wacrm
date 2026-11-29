@@ -13,8 +13,10 @@ const h = vi.hoisted(() => ({
   state: {
     conv: null as Record<string, unknown> | null,
     autoResponders: [] as { id: string }[],
+    botMessages: [] as { id: string; content_text: string | null; created_at: string }[],
     claim: true as boolean,
     updatePayload: null as Record<string, unknown> | null,
+    convUpdatePayload: null as Record<string, unknown> | null,
     rpcCalls: [] as { name: string; args: unknown }[],
   },
 }))
@@ -46,7 +48,19 @@ vi.mock('./admin-client', () => ({
         }
         return chain
       }
-      // conversations
+      if (table === 'messages') {
+        const chain: Record<string, unknown> = {
+          select: () => chain,
+          eq: () => chain,
+          order: () => chain,
+          limit: () =>
+            Promise.resolve({ data: h.state.botMessages, error: null }),
+          then: (resolve: (val: unknown) => void) =>
+            resolve({ data: h.state.botMessages, error: null }),
+        }
+        return chain
+      }
+      // conversations or other tables
       return {
         select: () => ({
           eq: () => ({
@@ -56,6 +70,9 @@ vi.mock('./admin-client', () => ({
         }),
         update: (payload: Record<string, unknown>) => {
           h.state.updatePayload = payload
+          if (table === 'conversations') {
+            h.state.convUpdatePayload = payload
+          }
           return { eq: () => Promise.resolve({ error: null }) }
         },
       }
@@ -100,8 +117,10 @@ beforeEach(() => {
     ai_reply_count: 0,
   }
   h.state.autoResponders = []
+  h.state.botMessages = []
   h.state.claim = true
   h.state.updatePayload = null
+  h.state.convUpdatePayload = null
   h.state.rpcCalls = []
   h.loadAiConfig.mockResolvedValue(aiConfig())
   h.buildConversationContext.mockResolvedValue([{ role: 'user', content: 'hi' }])
@@ -219,12 +238,110 @@ describe('dispatchInboundToAiReply — eligibility gates', () => {
     expect(h.engineSendText).not.toHaveBeenCalled()
   })
 
-  it('skips when the per-conversation cap is reached', async () => {
+  it('skips when the per-conversation cap is reached in active cycle', async () => {
     h.state.conv = {
       assigned_agent_id: null,
       ai_autoreply_disabled: false,
       ai_reply_count: 3,
     }
+    h.state.botMessages = [
+      {
+        id: 'bm-recent',
+        content_text: 'Recent response',
+        created_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+      },
+    ]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).not.toHaveBeenCalled()
+  })
+
+  it('starts a new interaction cycle after 24h inactivity when conversation reached cap previously', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 3,
+    }
+    // Bot message sent 25 hours ago (> 24h inactivity window)
+    h.state.botMessages = [
+      {
+        id: 'bm-old',
+        content_text: 'Old response from days ago',
+        created_at: new Date(Date.now() - 25 * 3600 * 1000).toISOString(),
+      },
+    ]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.state.convUpdatePayload).toMatchObject({
+      ai_reply_count: 0,
+      ai_autoreply_disabled: false,
+      ai_handoff_summary: null,
+    })
+    expect(h.state.rpcCalls).toEqual([
+      {
+        name: 'claim_ai_reply_slot',
+        args: { conversation_id: 'conv-1', max_replies: 3 },
+      },
+    ])
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: 'conv-1', text: 'Hello!' }),
+    )
+  })
+
+  it('starts a new cycle when forceAiReply is true even if conversation reached cap', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: true,
+      ai_reply_count: 3,
+    }
+    h.state.botMessages = [
+      {
+        id: 'bm-recent',
+        content_text: 'Recent response',
+        created_at: new Date(Date.now() - 60 * 1000).toISOString(),
+      },
+    ]
+    await dispatchInboundToAiReply({ ...ARGS, forceAiReply: true })
+    expect(h.state.convUpdatePayload).toMatchObject({
+      ai_reply_count: 0,
+      ai_autoreply_disabled: false,
+      ai_handoff_summary: null,
+    })
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({ conversationId: 'conv-1', text: 'Hello!' }),
+    )
+  })
+
+  it('skips when rapid burst limit is exceeded (>= 5 bot messages in last 2 minutes)', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 0,
+    }
+    const now = Date.now()
+    h.state.botMessages = [
+      { id: 'b1', content_text: 'm1', created_at: new Date(now - 10000).toISOString() },
+      { id: 'b2', content_text: 'm2', created_at: new Date(now - 20000).toISOString() },
+      { id: 'b3', content_text: 'm3', created_at: new Date(now - 30000).toISOString() },
+      { id: 'b4', content_text: 'm4', created_at: new Date(now - 40000).toISOString() },
+      { id: 'b5', content_text: 'm5', created_at: new Date(now - 50000).toISOString() },
+    ]
+    await dispatchInboundToAiReply(ARGS)
+    expect(h.engineSendText).not.toHaveBeenCalled()
+  })
+
+  it('skips when generated reply is identical to previous bot message (loop prevention)', async () => {
+    h.state.conv = {
+      assigned_agent_id: null,
+      ai_autoreply_disabled: false,
+      ai_reply_count: 0,
+    }
+    h.state.botMessages = [
+      {
+        id: 'b1',
+        content_text: 'Hello!',
+        created_at: new Date(Date.now() - 3600 * 1000).toISOString(),
+      },
+    ]
+    h.generateReply.mockResolvedValue({ text: 'Hello!', handoff: false })
     await dispatchInboundToAiReply(ARGS)
     expect(h.engineSendText).not.toHaveBeenCalled()
   })

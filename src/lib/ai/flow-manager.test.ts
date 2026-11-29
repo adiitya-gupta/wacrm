@@ -162,6 +162,11 @@ describe('Deterministic Conversation Flow Manager', () => {
     expect(matchServiceFromCatalog('AI & Automation', multiServices)?.id).toBe('srv-ai')
     expect(matchServiceFromCatalog('Marketing & SEO', multiServices)?.id).toBe('srv-seo')
     expect(matchServiceFromCatalog('Web & Development', multiServices)?.id).toBe('srv-web')
+
+    // Normalized ID matches (button ID prefixes / slugs)
+    expect(matchServiceFromCatalog('btn_srv_ai', multiServices)?.id).toBe('srv-ai')
+    expect(matchServiceFromCatalog('btn-seo', multiServices)?.id).toBe('srv-seo')
+    expect(matchServiceFromCatalog('srv_web', multiServices)?.id).toBe('srv-web')
   })
 
   it('Stage B: Immediately acknowledges selected service with benefit and exactly 2 options', async () => {

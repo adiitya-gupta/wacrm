@@ -1095,6 +1095,7 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         .update({
           assigned_agent_id: null,
           ai_autoreply_disabled: false,
+          ai_reply_count: 0,
           ai_handoff_summary: handoffSummary,
           updated_at: new Date().toISOString(),
         })
@@ -1107,11 +1108,51 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       const flowConfig = resolveEffectiveFlowConfig(aiConfig)
 
       const tapId = args.context.interactive_reply_id
-      const msgText = args.context.message_text || ''
+      const msgText = (args.context.message_text || '').trim()
 
-      // Prefer tapId if it directly matches a service ID in catalog, then msgText (button title)
+      let resolvedButtonTitle: string | null = null
+      if (tapId) {
+        try {
+          const { data: stepRows } = await db
+            .from('automation_steps')
+            .select('step_type, step_config')
+            .eq('automation_id', args.automation.id)
+
+          if (stepRows) {
+            for (const s of stepRows) {
+              const cfg = s.step_config as Record<string, unknown> | null
+              if (s.step_type === 'send_buttons' || cfg?.kind === 'buttons') {
+                const buttons = (cfg?.buttons as Array<{ id?: string; title?: string }>) || []
+                const found = buttons.find((b) => b?.id === tapId)
+                if (found?.title) {
+                  resolvedButtonTitle = found.title
+                  break
+                }
+              } else if (s.step_type === 'send_list' || cfg?.kind === 'list') {
+                const sections = (cfg?.sections as Array<{ rows?: Array<{ id?: string; title?: string }> }>) || []
+                for (const sec of sections) {
+                  const found = (sec.rows || []).find((r) => r?.id === tapId)
+                  if (found?.title) {
+                    resolvedButtonTitle = found.title
+                    break
+                  }
+                }
+                if (resolvedButtonTitle) break
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('[engine handover_to_ai] failed to resolve button title:', err)
+        }
+      }
+
+      // Match order:
+      // 1. Direct or normalized tapId match in catalog
+      // 2. Resolved button title match
+      // 3. Inbound message text match
       const matched =
         (tapId ? matchServiceFromCatalog(tapId, profile.services) : null) ||
+        (resolvedButtonTitle ? matchServiceFromCatalog(resolvedButtonTitle, profile.services) : null) ||
         (msgText ? matchServiceFromCatalog(msgText, profile.services) : null)
 
       const qual = await loadOrCreateQualification(
@@ -1136,33 +1177,66 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         flowState.pendingBooking = {}
         flowState.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
       } else {
-        // Purge any stale non-catalog service from obsolete sessions
-        if (flowState.selectedService) {
-          const stillValid = profile.services.some((s) => s.id === flowState.selectedService)
-          if (!stillValid) {
-            flowState.selectedService = null
-            flowState.selectedServiceName = null
-            flowState.benefitsExplained = false
+        const candidateRaw = resolvedButtonTitle || msgText || tapId || ''
+        const isExistingValid =
+          flowState.selectedService &&
+          profile.services.some((s) => s.id === flowState.selectedService)
+
+        if (isExistingValid) {
+          console.info('[engine handover_to_ai] preserving existing valid service selection:', {
+            accountId: args.automation.account_id,
+            existingService: flowState.selectedService,
+          })
+        } else if (candidateRaw && profile.services.length > 0) {
+          const fallback =
+            profile.services.find(
+              (s) =>
+                s.id === 'srv-general-inquiry' ||
+                s.name.toLowerCase().includes('general') ||
+                s.name.toLowerCase().includes('inquiry'),
+            ) || profile.services[0]
+
+          flowState.selectedService = fallback.id
+          flowState.selectedServiceName = candidateRaw || fallback.name
+          flowState.informationCollected['customer_service_selection'] = candidateRaw
+          if (!flowState.servicesIdentified.includes(fallback.name)) {
+            flowState.servicesIdentified.push(fallback.name)
           }
+          flowState.benefitsExplained = false
+          flowState.discoveryQuestionsAsked = 0
+          flowState.pricingRequested = false
+          flowState.consultationRequested = false
+          flowState.pricingDiscussed = false
+          flowState.pendingBooking = {}
+          flowState.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
+
+          console.info('[engine handover_to_ai] service selection mapped to fallback:', {
+            accountId: args.automation.account_id,
+            candidateRaw,
+            fallbackId: fallback.id,
+            fallbackName: fallback.name,
+          })
+        } else {
+          console.info('[engine handover_to_ai] no service selection provided; initiating discovery:', {
+            accountId: args.automation.account_id,
+            hasTapId: Boolean(tapId),
+            msgLength: msgText.length,
+          })
         }
-        console.info('[engine handover_to_ai] service selection unmapped in catalog:', {
-          accountId: args.automation.account_id,
-          hasTapId: Boolean(tapId),
-          msgLength: msgText.length,
-        })
       }
       if (cfg.instruction) {
         flowState.informationCollected['automation_instruction'] = cfg.instruction
       }
 
+      const hasService = Boolean(matched || flowState.selectedService)
       await persistFlowState(
         db,
         qual.id,
         flowState,
-        matched ? 'LEAD_QUALIFIED' : 'REQUIREMENT_DISCOVERY',
+        hasService ? 'LEAD_QUALIFIED' : 'REQUIREMENT_DISCOVERY',
       )
 
-      if (msgText || tapId) {
+      if (msgText || tapId || resolvedButtonTitle) {
         await dispatchInboundToAiReply({
           accountId: args.automation.account_id,
           conversationId,
@@ -1175,7 +1249,7 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         }
       }
 
-      return `handed over to AI Agent${matched ? ` (service: ${matched.name})` : ''}`
+      return `handed over to AI Agent${flowState.selectedServiceName ? ` (service: ${flowState.selectedServiceName})` : ''}`
     }
 
     default:

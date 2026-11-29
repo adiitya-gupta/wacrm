@@ -103,13 +103,21 @@ export async function dispatchInboundToAiReply(
       return
     }
 
-    // Fetch conversation state, message context, token quota, and contact info in parallel
-    const [convRes, messages, tokenQuota, contactRes] = await Promise.all([
+    // Fetch conversation state, recent bot messages for lifecycle & loop protection,
+    // message context, token quota, and contact info in parallel
+    const [convRes, botMsgsRes, messages, tokenQuota, contactRes] = await Promise.all([
       db
         .from('conversations')
         .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
         .eq('id', conversationId)
         .maybeSingle(),
+      db
+        .from('messages')
+        .select('id, content_text, created_at')
+        .eq('conversation_id', conversationId)
+        .eq('sender_type', 'bot')
+        .order('created_at', { ascending: false })
+        .limit(10),
       buildConversationContext(db, conversationId),
       checkAccountQuota(db, accountId, 'ai_tokens'),
       db
@@ -129,12 +137,57 @@ export async function dispatchInboundToAiReply(
       console.info(`[ai auto-reply] skipping: conversation ${conversationId} is owned by human agent ${conv.assigned_agent_id}`)
       return
     }
+
+    const botMessages = (botMsgsRes.data || []) as { id: string; content_text: string | null; created_at: string }[]
+    const lastBotMsg = botMessages[0]
+    const lastBotTime = lastBotMsg?.created_at ? new Date(lastBotMsg.created_at).getTime() : 0
+    const timeSinceLastBot = lastBotTime > 0 ? Date.now() - lastBotTime : Infinity
+
+    // Interaction cycle evaluation:
+    // A new cycle starts if forced (e.g. handover_to_ai) OR if the conversation has been inactive for >= 24h
+    const CYCLE_INACTIVITY_MS = (Number(process.env.AI_CYCLE_INACTIVITY_HOURS) || 24) * 3600 * 1000
+    const isNewCycle = Boolean(forceAiReply) || (lastBotTime > 0 && timeSinceLastBot >= CYCLE_INACTIVITY_MS)
+
+    if (isNewCycle && (conv.ai_reply_count > 0 || conv.ai_autoreply_disabled)) {
+      console.info(
+        `[ai auto-reply] starting new interaction cycle for conversation ${conversationId} (timeSinceLastBot: ${timeSinceLastBot === Infinity ? 'none' : Math.round(timeSinceLastBot / 1000) + 's'}, force: ${Boolean(forceAiReply)})`,
+      )
+      await db
+        .from('conversations')
+        .update({
+          ai_reply_count: 0,
+          ai_autoreply_disabled: false,
+          ai_handoff_summary: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq('id', conversationId)
+
+      conv.ai_reply_count = 0
+      conv.ai_autoreply_disabled = false
+    }
+
     if (conv.ai_autoreply_disabled) {
-      console.info(`[ai auto-reply] skipping: auto-reply is disabled for conversation ${conversationId} (prior handoff)`)
+      console.info(`[ai auto-reply] skipping: auto-reply is disabled for conversation ${conversationId} (prior handoff in active cycle)`)
       return
     }
+
     if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
-      console.info(`[ai auto-reply] skipping: conversation ${conversationId} reached cap (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation})`)
+      console.info(
+        `[ai auto-reply] skipping: conversation ${conversationId} reached cap (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation}) in active cycle (last bot reply was ${timeSinceLastBot === Infinity ? 'unknown' : Math.round(timeSinceLastBot / 60000) + 'm'} ago)`,
+      )
+      return
+    }
+
+    // Loop protection 1: Rapid burst check (skip if >= 5 bot messages in last 2 minutes)
+    const twoMinutesAgo = Date.now() - 120_000
+    const recentBurstCount = botMessages.filter(
+      (m) => m.created_at && new Date(m.created_at).getTime() > twoMinutesAgo,
+    ).length
+
+    if (recentBurstCount >= 5) {
+      console.warn(
+        `[ai auto-reply] skipping: rapid burst limit exceeded for conversation ${conversationId} (${recentBurstCount} bot replies in last 2 minutes)`,
+      )
       return
     }
 
@@ -335,6 +388,18 @@ export async function dispatchInboundToAiReply(
         }
       }
       return
+    }
+
+    // Loop protection 2: Repeated identical consecutive response check
+    if (text && lastBotMsg?.content_text) {
+      const cleanNew = text.trim().toLowerCase()
+      const cleanLast = lastBotMsg.content_text.trim().toLowerCase()
+      if (cleanNew.length > 0 && cleanNew === cleanLast) {
+        console.warn(
+          `[ai auto-reply] skipping: generated reply is identical to previous bot message in conversation ${conversationId}`,
+        )
+        return
+      }
     }
 
     // Atomically claim a reply slot: the cap check + increment happen in

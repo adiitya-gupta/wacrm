@@ -13,6 +13,13 @@ import { getT } from '@/lib/i18n/translate'
 const t = getT('LibErrors')
 
 const PRIVATE_HOST_ALLOWLIST_ENV = 'AI_PROVIDER_ALLOWED_PRIVATE_HOSTS'
+const DELIVERABLE_HOST_CACHE_TTL_MS = 60_000
+const deliverableHostCache = new Map<string, { ok: boolean; expiresAt: number }>()
+
+function isStaticIpLiteral(hostname: string): boolean {
+  const h = normalizeHost(hostname)
+  return /^\d{1,3}(\.\d{1,3}){3}$/.test(h) || h.includes(':')
+}
 
 function normalizeHost(host: string): string {
   return host.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '')
@@ -96,7 +103,7 @@ interface OpenAiCompatibleResponse {
 export async function generateOpenAiCompatible(
   args: ProviderArgs,
 ): Promise<ProviderResult> {
-  const { apiKey, model, systemPrompt, messages, timeoutMs, baseUrl } = args
+  const { apiKey, model, systemPrompt, messages, timeoutMs, baseUrl, maxTokens } = args
   const normalizedBase = normalizeOpenAiCompatibleBaseUrl(baseUrl ?? '')
   const isCloudflareRun = normalizedBase.includes('/ai/run')
   const endpoint =
@@ -104,13 +111,34 @@ export async function generateOpenAiCompatible(
       ? `${normalizedBase}/${model.trim().replace(/^\/+/, '')}`
       : normalizedBase
 
+  const parsedEndpoint = new URL(endpoint)
+  const hostname = normalizeHost(parsedEndpoint.hostname)
+  const allowList = allowedPrivateHosts()
+  const useHostCache =
+    allowList.size === 0 && !isStaticIpLiteral(hostname) && parsedEndpoint.protocol === 'https:'
+
   let deliverable = false
-  try {
-    deliverable = await isDeliverableUrl(endpoint, {
-      allowPrivateHosts: allowedPrivateHosts(),
-    })
-  } catch {
-    deliverable = false
+  if (useHostCache) {
+    const cached = deliverableHostCache.get(hostname)
+    if (cached && cached.expiresAt > Date.now()) {
+      deliverable = cached.ok
+    }
+  }
+
+  if (!deliverable) {
+    try {
+      deliverable = await isDeliverableUrl(endpoint, {
+        allowPrivateHosts: allowList,
+      })
+      if (useHostCache && deliverable) {
+        deliverableHostCache.set(hostname, {
+          ok: true,
+          expiresAt: Date.now() + DELIVERABLE_HOST_CACHE_TTL_MS,
+        })
+      }
+    } catch {
+      deliverable = false
+    }
   }
 
   if (!deliverable) {
@@ -120,6 +148,7 @@ export async function generateOpenAiCompatible(
     })
   }
 
+  const resolvedMaxTokens = maxTokens ?? MAX_OUTPUT_TOKENS
   const normalizedMessages = [
     { role: 'system', content: systemPrompt },
     ...mergeConsecutive(messages),
@@ -127,12 +156,12 @@ export async function generateOpenAiCompatible(
   const payload = isCloudflareRun
     ? {
         messages: normalizedMessages,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: resolvedMaxTokens,
       }
     : {
         model,
         messages: normalizedMessages,
-        max_tokens: MAX_OUTPUT_TOKENS,
+        max_tokens: resolvedMaxTokens,
       }
 
   let res: Response

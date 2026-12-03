@@ -3,6 +3,8 @@ import {
   processConversationFlow,
   resolveEffectiveBusinessProfile,
   matchServiceFromCatalog,
+  persistFlowState,
+  __resetFlowStateColumnCacheForTests,
 } from './flow-manager'
 import type { AiConfig, ChatMessage, ServiceItem } from './types'
 import { DEFAULT_AI_BUSINESS_PROFILE } from './defaults'
@@ -925,6 +927,109 @@ describe('Deterministic Conversation Flow Manager', () => {
       expect(turn4.text).not.toContain('Great choice! Thanks for your interest in our Website & Web Application Development services')
       // Must continue scheduling/consultation workflow
       expect(turn4.text).toContain('consultation')
+    })
+  })
+
+  describe('Latency Optimizations & Safety Caching', () => {
+    it('skips loadSchedulingSettings on non-scheduling discovery turns and respects maxTokens/deferPersist', async () => {
+      const { loadSchedulingSettings } = await import('@/lib/scheduling/availability')
+      const { generateReply } = await import('./generate')
+      vi.mocked(loadSchedulingSettings).mockClear()
+      vi.mocked(generateReply).mockClear()
+
+      const qualRow = {
+        id: 'qual-opt-1',
+        account_id: 'acct-custom-tenant',
+        contact_id: 'contact-test',
+        conversation_id: 'conv-opt-1',
+        state: 'NEW_LEAD',
+        qualification_notes: null,
+        proposed_slots: [],
+      }
+      const db = createMockSupabase(qualRow)
+      const timingSpy = vi.fn()
+
+      const res = await processConversationFlow({
+        db,
+        accountId: 'acct-custom-tenant',
+        conversationId: 'conv-opt-1',
+        contactId: 'contact-test',
+        messages: [{ role: 'user', content: 'Hello, we run a coaching institute' }],
+        config: {
+          ...baseConfig,
+          businessProfile: {
+            ...DEFAULT_AI_BUSINESS_PROFILE,
+            businessName: 'Opsiys Labs',
+          },
+        },
+        contactName: 'Adi',
+        preloadedQualification: qualRow,
+        deferPersist: true,
+        maxTokens: 280,
+        knowledge: ['We automate lead capture on WhatsApp.'],
+        onLlmTiming: timingSpy,
+      })
+
+      expect(loadSchedulingSettings).not.toHaveBeenCalled()
+      expect(vi.mocked(generateReply)).toHaveBeenCalledWith(
+        expect.objectContaining({
+          maxTokens: 280,
+          systemPrompt: expect.stringContaining('RELEVANT KNOWLEDGE BASE EXCERPTS'),
+        }),
+      )
+      expect(timingSpy).toHaveBeenCalledTimes(1)
+      expect(res.pendingPersist).toBeDefined()
+      await res.pendingPersist
+    })
+
+    it('caches missing flow_state column (42703) across persistFlowState calls', async () => {
+      __resetFlowStateColumnCacheForTests()
+      const updatePayloads: Array<Record<string, unknown>> = []
+      const db = {
+        from: () => ({
+          update: (payload: Record<string, unknown>) => {
+            updatePayloads.push({ ...payload })
+            return {
+              eq: async () => {
+                if ('flow_state' in payload) {
+                  return { error: { code: '42703', message: 'column flow_state does not exist' } }
+                }
+                return { error: null }
+              },
+            }
+          },
+        }),
+      } as unknown as SupabaseClient
+
+      const sampleState = {
+        currentFlow: 'service_to_conversion' as const,
+        currentStage: 'STAGE_A_UNDERSTAND' as const,
+        servicesIdentified: [],
+        selectedService: null,
+        selectedServiceName: null,
+        informationCollected: {},
+        lastQuestionAsked: null,
+        optionsOffered: [],
+        selectedOption: null,
+        discoveryQuestionsAsked: 0,
+        pricingRequested: false,
+        consultationRequested: false,
+        benefitsExplained: false,
+        pricingDiscussed: false,
+        pendingBooking: {},
+        status: 'in_progress' as const,
+      }
+
+      await persistFlowState(db, 'q-1', sampleState, 'REQUIREMENT_DISCOVERY')
+      expect(updatePayloads).toHaveLength(2)
+      expect('flow_state' in updatePayloads[0]).toBe(true)
+      expect('flow_state' in updatePayloads[1]).toBe(false)
+
+      await persistFlowState(db, 'q-1', sampleState, 'REQUIREMENT_DISCOVERY')
+      // Third write went straight without flow_state (no retry needed!)
+      expect(updatePayloads).toHaveLength(3)
+      expect('flow_state' in updatePayloads[2]).toBe(false)
+      __resetFlowStateColumnCacheForTests()
     })
   })
 })

@@ -32,8 +32,17 @@ export const HANDOFF_SENTINEL = '[[HANDOFF]]'
  *  bounds token spend on the caller's own key. */
 export const MAX_OUTPUT_TOKENS = 1024
 
+/** Tighter output cap for real-time WhatsApp auto-replies (2–4 concise
+ *  sentences) to prevent runaway token generation latency. */
+export const AUTO_REPLY_MAX_OUTPUT_TOKENS = 280
+
+export function autoReplyMaxOutputTokens(): number {
+  const raw = Number(process.env.AI_AUTO_REPLY_MAX_TOKENS)
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : AUTO_REPLY_MAX_OUTPUT_TOKENS
+}
+
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
-const DEFAULT_CONTEXT_MESSAGE_LIMIT = 20
+const DEFAULT_CONTEXT_MESSAGE_LIMIT = 10
 
 /** Per-call provider timeout. Override with `AI_REQUEST_TIMEOUT_MS`. */
 export function aiRequestTimeoutMs(): number {

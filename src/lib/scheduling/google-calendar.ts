@@ -155,6 +155,7 @@ export async function refreshGoogleAccessToken(
         refresh_token: refreshToken,
         grant_type: 'refresh_token',
       }),
+      signal: AbortSignal.timeout(6000),
     });
 
     if (!res.ok) {
@@ -497,6 +498,7 @@ export async function queryGoogleBusyPeriods(
         timeMax,
         items: [{ id: calendarId }],
       }),
+      signal: AbortSignal.timeout(6000),
     });
 
     if (!res.ok) {

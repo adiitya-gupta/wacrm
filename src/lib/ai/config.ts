@@ -27,6 +27,22 @@ interface AiConfigRow {
 const CONFIG_COLUMNS =
   'provider, model, base_url, api_key, system_prompt, is_active, auto_reply_enabled, auto_reply_max_per_conversation, handoff_agent_id, embeddings_api_key'
 
+const SCHEMA_RETRY_INTERVAL_MS = 5 * 60 * 1000
+let hasExtendedAiConfigColumns: boolean | null = null
+let extendedColumnsCheckedAt = 0
+
+export function __resetAiConfigSchemaCacheForTests(): void {
+  hasExtendedAiConfigColumns = null
+  extendedColumnsCheckedAt = 0
+}
+
+function shouldTryExtendedColumns(): boolean {
+  if (hasExtendedAiConfigColumns === null || hasExtendedAiConfigColumns === true) {
+    return true
+  }
+  return Date.now() - extendedColumnsCheckedAt > SCHEMA_RETRY_INTERVAL_MS
+}
+
 export async function loadAiConfig(
   db: SupabaseClient,
   accountId: string,
@@ -36,26 +52,63 @@ export async function loadAiConfig(
 
   let data: AiConfigRow | null = null
   let error: { code?: string; message?: string } | null = null
+  let prefetchedAccountMeta: Record<string, unknown> | null = null
 
-  // Try selecting with extended business_profile and flow columns
-  const primaryRes = await db
-    .from('ai_configs')
-    .select(`${CONFIG_COLUMNS}, business_profile, conversation_flow, message_templates`)
-    .eq('account_id', accountId)
-    .maybeSingle()
-
-  if (primaryRes.error && (primaryRes.error.code === '42703' || primaryRes.error.code === 'PGRST100' || primaryRes.error.message?.includes('column'))) {
-    // Backward-compatible fallback if migration 053 hasn't run yet
-    const fallbackRes = await db
+  if (shouldTryExtendedColumns()) {
+    // Try selecting with extended business_profile and flow columns
+    const primaryRes = await db
       .from('ai_configs')
-      .select(CONFIG_COLUMNS)
+      .select(`${CONFIG_COLUMNS}, business_profile, conversation_flow, message_templates`)
       .eq('account_id', accountId)
       .maybeSingle()
+
+    if (primaryRes.error && (primaryRes.error.code === '42703' || primaryRes.error.code === 'PGRST100' || primaryRes.error.message?.includes('column'))) {
+      hasExtendedAiConfigColumns = false
+      extendedColumnsCheckedAt = Date.now()
+      // Backward-compatible fallback + accounts.metadata in parallel (1 RTT instead of 2 sequential)
+      const [fallbackRes, accRes] = await Promise.all([
+        db
+          .from('ai_configs')
+          .select(CONFIG_COLUMNS)
+          .eq('account_id', accountId)
+          .maybeSingle(),
+        Promise.resolve(
+          db
+            .from('accounts')
+            .select('metadata')
+            .eq('id', accountId)
+            .maybeSingle(),
+        ).catch(() => ({ data: null })),
+      ])
+      data = fallbackRes.data as AiConfigRow | null
+      error = fallbackRes.error
+      prefetchedAccountMeta = (accRes?.data?.metadata as Record<string, unknown>) ?? null
+    } else {
+      if (!primaryRes.error) {
+        hasExtendedAiConfigColumns = true
+      }
+      data = primaryRes.data as AiConfigRow | null
+      error = primaryRes.error
+    }
+  } else {
+    // Schema lacks 053 columns — load base ai_configs + accounts.metadata in 1 parallel RTT
+    const [fallbackRes, accRes] = await Promise.all([
+      db
+        .from('ai_configs')
+        .select(CONFIG_COLUMNS)
+        .eq('account_id', accountId)
+        .maybeSingle(),
+      Promise.resolve(
+        db
+          .from('accounts')
+          .select('metadata')
+          .eq('id', accountId)
+          .maybeSingle(),
+      ).catch(() => ({ data: null })),
+    ])
     data = fallbackRes.data as AiConfigRow | null
     error = fallbackRes.error
-  } else {
-    data = primaryRes.data as AiConfigRow | null
-    error = primaryRes.error
+    prefetchedAccountMeta = (accRes?.data?.metadata as Record<string, unknown>) ?? null
   }
 
   if (error) throw error
@@ -106,12 +159,15 @@ export async function loadAiConfig(
 
   if (!businessProfile || !businessProfile.services || businessProfile.services.length === 0 || !conversationFlow || !messageTemplates) {
     try {
-      const { data: acc } = await db
-        .from('accounts')
-        .select('metadata')
-        .eq('id', accountId)
-        .maybeSingle()
-      const meta = (acc?.metadata as Record<string, unknown>) ?? {}
+      let meta = prefetchedAccountMeta
+      if (meta === null) {
+        const { data: acc } = await db
+          .from('accounts')
+          .select('metadata')
+          .eq('id', accountId)
+          .maybeSingle()
+        meta = (acc?.metadata as Record<string, unknown>) ?? {}
+      }
       if (meta.ai_business_profile) {
         const metaProfile = meta.ai_business_profile as AiBusinessProfile
         if (!businessProfile) {

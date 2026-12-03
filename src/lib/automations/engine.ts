@@ -27,6 +27,7 @@ import { validateInteractivePayload } from '@/lib/whatsapp/interactive'
 import { isDeliverableUrl } from '@/lib/webhooks/ssrf'
 import { getT } from '@/lib/i18n/translate'
 import { loadAiConfig } from '@/lib/ai/config'
+import type { AiConfig, ChatMessage } from '@/lib/ai/types'
 import {
   resolveEffectiveBusinessProfile,
   resolveEffectiveFlowConfig,
@@ -34,8 +35,13 @@ import {
   loadOrCreateQualification,
   deserializeFlowState,
   persistFlowState,
+  type LeadQualificationRecord,
 } from '@/lib/ai/flow-manager'
-import { dispatchInboundToAiReply } from '@/lib/ai/auto-reply'
+import {
+  dispatchInboundToAiReply,
+  type AutoReplyTimingTrace,
+} from '@/lib/ai/auto-reply'
+import type { MetaCredentials, PreloadedContact } from '@/lib/flows/meta-send'
 
 /** Step errors land in automation_logs and are shown on the logs page. */
 const tErr = getT('LibErrors.engine')
@@ -59,7 +65,30 @@ export interface AutomationContext {
   interactive_reply_id?: string
 }
 
-export interface DispatchInput {
+export interface AutomationPreloadContext {
+  skipOwnershipChecks?: boolean
+  conversationVerified?: boolean
+  inboundMessageId?: string
+  preloadedAutomations?: Automation[]
+  preloadedAiConfig?: AiConfig | null
+  preloadedCredentials?: MetaCredentials | null
+  preloadedContact?: PreloadedContact | null
+  preloadedConversation?: {
+    assigned_agent_id?: string | null
+    ai_autoreply_disabled?: boolean | null
+    ai_reply_count?: number | null
+  } | null
+  preloadedMessages?: ChatMessage[] | null
+  preloadedBotMessages?: Array<{ id: string; content_text: string | null; created_at: string }> | null
+  preloadedQualification?: LeadQualificationRecord | null
+  preloadedKnowledge?: string[] | null
+  preloadedQuota?: { allowed: boolean; reason?: string } | null
+  preloadedRateLimitOk?: boolean | null
+  deferredTasks?: Promise<unknown>[]
+  timingTrace?: AutoReplyTimingTrace
+}
+
+export interface DispatchInput extends AutomationPreloadContext {
   /** Account-level tenancy key. Drives the lookup of which active
    *  automations to fire — `automations.account_id` is the tenant
    *  isolation after migration 017. Replaces the previous `userId`
@@ -101,70 +130,77 @@ export async function runAutomationsForTrigger(
   try {
     const db = supabaseAdmin()
 
-    // Tenant isolation. `contactId` can be caller-supplied (the manual
-    // POST /api/automations/engine entrypoint reads it straight from the
-    // request body), and every step below runs through the service-role
-    // client, which bypasses RLS. So before any step can touch the
-    // contact, verify it actually belongs to this account. A foreign or
-    // forged id is refused silently — callers are fire-and-forget, and a
-    // distinct error would leak whether a given contact UUID exists.
-    if (input.contactId) {
-      const { data: owned, error: ownErr } = await db
-        .from('contacts')
-        .select('id')
-        .eq('id', input.contactId)
+    // Run tenant ownership guards concurrently before querying automations
+    // (unless already verified by the trusted webhook path).
+    const skipOwnership = Boolean(input.skipOwnershipChecks)
+    if (!skipOwnership && (input.contactId || input.context?.conversation_id)) {
+      const [contactCheckRes, convCheckRes] = await Promise.all([
+        input.contactId
+          ? db
+              .from('contacts')
+              .select('id')
+              .eq('id', input.contactId)
+              .eq('account_id', input.accountId)
+              .maybeSingle()
+          : Promise.resolve(null),
+        input.context?.conversation_id
+          ? db
+              .from('conversations')
+              .select('id')
+              .eq('id', input.context.conversation_id)
+              .eq('account_id', input.accountId)
+              .maybeSingle()
+          : Promise.resolve(null),
+      ])
+
+      if (contactCheckRes) {
+        if (contactCheckRes.error) {
+          console.error('[automations] contact ownership check failed:', contactCheckRes.error)
+          return result
+        }
+        if (!contactCheckRes.data) {
+          console.warn('[automations] contact not in account, refusing dispatch', input.contactId)
+          return result
+        }
+      }
+
+      if (convCheckRes) {
+        if (convCheckRes.error) {
+          console.error('[automations] conversation ownership check failed:', convCheckRes.error)
+          return result
+        }
+        if (!convCheckRes.data) {
+          console.warn(
+            '[automations] conversation not in account, refusing dispatch',
+            input.context?.conversation_id,
+          )
+          return result
+        }
+      }
+    }
+
+    let automations: Automation[] | null = null
+    if (input.preloadedAutomations) {
+      automations = input.preloadedAutomations.filter(
+        (a) => a.trigger_type === input.triggerType && a.is_active !== false,
+      )
+    } else {
+      const automationsRes = await db
+        .from('automations')
+        .select('*')
         .eq('account_id', input.accountId)
-        .maybeSingle()
-      if (ownErr) {
-        console.error('[automations] contact ownership check failed:', ownErr)
+        .eq('trigger_type', input.triggerType)
+        .eq('is_active', true)
+      if (automationsRes.error) {
+        console.error('[automations] fetch failed:', automationsRes.error)
         return result
       }
-      if (!owned) {
-        console.warn('[automations] contact not in account, refusing dispatch', input.contactId)
-        return result
-      }
+      automations = automationsRes.data as Automation[] | null
     }
 
-    // Same argument for `context.conversation_id` (GHSA-m4fx-g6pr-hrw8).
-    // It rides in on the same caller-supplied body, and every send step
-    // writes a `messages` row and a `conversations` preview update keyed
-    // on it through the service-role client — so an unvalidated id let a
-    // caller inject a message into another tenant's conversation. Refuse
-    // the same way: silently, with no existence oracle.
-    if (input.context?.conversation_id) {
-      const { data: conv, error: convErr } = await db
-        .from('conversations')
-        .select('id')
-        .eq('id', input.context.conversation_id)
-        .eq('account_id', input.accountId)
-        .maybeSingle()
-      if (convErr) {
-        console.error('[automations] conversation ownership check failed:', convErr)
-        return result
-      }
-      if (!conv) {
-        console.warn(
-          '[automations] conversation not in account, refusing dispatch',
-          input.context.conversation_id,
-        )
-        return result
-      }
-    }
-
-    const { data: automations, error } = await db
-      .from('automations')
-      .select('*')
-      .eq('account_id', input.accountId)
-      .eq('trigger_type', input.triggerType)
-      .eq('is_active', true)
-
-    if (error) {
-      console.error('[automations] fetch failed:', error)
-      return result
-    }
     if (!automations || automations.length === 0) return result
 
-    for (const automation of automations as Automation[]) {
+    for (const automation of automations) {
       if (!triggerMatches(automation, input.context)) continue
       result.matchedCount++
       try {
@@ -322,6 +358,7 @@ export interface AwaitingReplyInput {
   /** The inbound that may be the reply. Overwrites the parked run's
    *  message fields so the steps after the wait see the reply. */
   context: Pick<AutomationContext, 'message_text' | 'conversation_id' | 'interactive_reply_id'>
+  preload?: AutomationPreloadContext
 }
 
 /**
@@ -371,12 +408,19 @@ export async function resumeAwaitingReply(input: AwaitingReplyInput): Promise<bo
     if (!claim) return false
     claimedId = pending.id
 
-    const { data: automation } = await db
-      .from('automations')
-      .select('*')
-      .eq('id', pending.automation_id)
-      .eq('account_id', input.accountId)
-      .maybeSingle()
+    const preloadedAuto = input.preload?.preloadedAutomations?.find(
+      (a) => a.id === pending.automation_id,
+    )
+    const automation =
+      preloadedAuto ??
+      (
+        await db
+          .from('automations')
+          .select('*')
+          .eq('id', pending.automation_id)
+          .eq('account_id', input.accountId)
+          .maybeSingle()
+      ).data
     if (!automation || !(automation as Automation).is_active) {
       // Paused or deleted while waiting: drop the wait and let the
       // message go through the normal triggers instead.
@@ -401,6 +445,7 @@ export async function resumeAwaitingReply(input: AwaitingReplyInput): Promise<bo
       startPosition: pending.next_step_position,
       logId: pending.log_id,
       triggerEvent: 'resumed_reply',
+      preload: input.preload,
     })
     await markPending(pending.id, 'done')
     return true
@@ -459,31 +504,30 @@ interface PendingRow {
 async function executeAutomation(automation: Automation, input: DispatchInput) {
   const db = supabaseAdmin()
 
-  const { data: log, error: logErr } = await db
-    .from('automation_logs')
-    .insert({
-      automation_id: automation.id,
-      // Tenancy: matches automation.account_id (NOT NULL post-017).
-      account_id: automation.account_id,
-      // Audit: keeps the historical "author of this automation"
-      // pointer so logs still attribute to the right user even
-      // after teammates join the account.
-      user_id: automation.user_id,
-      contact_id: input.contactId ?? null,
-      trigger_event: input.triggerType,
-      steps_executed: [],
-      // Seeded pessimistically. The row is written BEFORE any step runs,
-      // and every terminal path below overwrites it (`appendResults` at
-      // the outermost scope, or `finalizeLog`). Seeding 'success' meant a
-      // run that died mid-flight — the process frozen, the pod recycled —
-      // left a permanent `status: 'success'` with `steps_executed: []`,
-      // indistinguishable from an automation that genuinely had nothing
-      // to do. 'failed' inverts that: the status only becomes success if
-      // execution actually reached the end. See issue #409.
-      status: 'failed',
-    })
-    .select()
-    .single()
+  const [{ data: log, error: logErr }, { data: allSteps, error: allStepsErr }] = await Promise.all([
+    db
+      .from('automation_logs')
+      .insert({
+        automation_id: automation.id,
+        // Tenancy: matches automation.account_id (NOT NULL post-017).
+        account_id: automation.account_id,
+        // Audit: keeps the historical "author of this automation"
+        // pointer so logs still attribute to the right user even
+        // after teammates join the account.
+        user_id: automation.user_id,
+        contact_id: input.contactId ?? null,
+        trigger_event: input.triggerType,
+        steps_executed: [],
+        status: 'failed',
+      })
+      .select()
+      .single(),
+    db
+      .from('automation_steps')
+      .select('*')
+      .eq('automation_id', automation.id)
+      .order('position', { ascending: true }),
+  ])
 
   if (logErr || !log) {
     console.error('[automations] cannot create log:', logErr)
@@ -503,17 +547,25 @@ async function executeAutomation(automation: Automation, input: DispatchInput) {
     triggerEvent: input.triggerType,
     tracker,
     suppressConversationalReplies: input.suppressConversationalReplies,
+    preloadedSteps: !allStepsErr && allSteps ? (allSteps as AutomationStep[]) : undefined,
+    preload: input,
   })
 
   // Atomic counter update via the SQL function from migration 007.
-  // Doing this with a client-side read-modify-write raced when the
-  // same automation fired for two contacts simultaneously — both
-  // would read N and both write N+1, losing one count permanently.
-  const { error: rpcErr } = await db.rpc('increment_automation_execution_count', {
-    p_automation_id: automation.id,
+  const counterPromise = Promise.resolve(
+    db.rpc('increment_automation_execution_count', {
+      p_automation_id: automation.id,
+    }),
+  ).then(({ error: rpcErr }) => {
+    if (rpcErr) {
+      console.error('[automations] increment counter failed:', rpcErr)
+    }
   })
-  if (rpcErr) {
-    console.error('[automations] increment counter failed:', rpcErr)
+
+  if (input.deferredTasks) {
+    input.deferredTasks.push(counterPromise)
+  } else {
+    await counterPromise
   }
 
   return { replied: tracker.replied }
@@ -530,6 +582,8 @@ interface ExecuteArgs {
   triggerEvent: string
   tracker?: { replied: boolean; interactiveSent?: boolean }
   suppressConversationalReplies?: boolean
+  preloadedSteps?: AutomationStep[]
+  preload?: AutomationPreloadContext
 }
 
 /**
@@ -542,19 +596,39 @@ type ScopeOutcome = 'completed' | 'suspended' | 'failed'
 async function executeStepsFrom(args: ExecuteArgs): Promise<ScopeOutcome> {
   const db = supabaseAdmin()
 
-  const baseQuery = db
-    .from('automation_steps')
-    .select('*')
-    .eq('automation_id', args.automation.id)
-    .gte('position', args.startPosition)
-    .order('position', { ascending: true })
+  let steps: AutomationStep[] | null = null
+  let stepsErr: { message: string } | null = null
 
-  const scoped =
-    args.parentStepId === null
-      ? baseQuery.is('parent_step_id', null)
-      : baseQuery.eq('parent_step_id', args.parentStepId).eq('branch', args.branch ?? 'yes')
+  if (args.preloadedSteps) {
+    steps = args.preloadedSteps
+      .filter((s) => {
+        if (s.position < args.startPosition) return false
+        if (args.parentStepId === null) {
+          return (s.parent_step_id ?? null) === null
+        }
+        return (
+          s.parent_step_id === args.parentStepId &&
+          (s.branch ?? null) === (args.branch ?? 'yes')
+        )
+      })
+      .sort((a, b) => a.position - b.position)
+  } else {
+    const baseQuery = db
+      .from('automation_steps')
+      .select('*')
+      .eq('automation_id', args.automation.id)
+      .gte('position', args.startPosition)
+      .order('position', { ascending: true })
 
-  const { data: steps, error: stepsErr } = await scoped
+    const scoped =
+      args.parentStepId === null
+        ? baseQuery.is('parent_step_id', null)
+        : baseQuery.eq('parent_step_id', args.parentStepId).eq('branch', args.branch ?? 'yes')
+
+    const res = await scoped
+    steps = res.data as AutomationStep[] | null
+    stepsErr = res.error
+  }
 
   if (stepsErr) {
     await finalizeLog(args.logId, 'failed', stepsErr.message)
@@ -1090,59 +1164,82 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         ? `Handed over to AI Agent: ${cfg.instruction}`
         : 'Handed over to AI Agent via automation'
 
-      await db
-        .from('conversations')
-        .update({
-          assigned_agent_id: null,
-          ai_autoreply_disabled: false,
-          ai_reply_count: 0,
-          ai_handoff_summary: handoffSummary,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', conversationId)
-        .eq('account_id', args.automation.account_id)
+      const tapId = args.context.interactive_reply_id
+      const msgText = (args.context.message_text || '').trim()
 
-      const aiConfig = await loadAiConfig(db, args.automation.account_id)
+      // Resolve interactive button title from already-loaded steps when available
+      let resolvedButtonTitle: string | null = null
+      let stepRowsForButtons: Array<{ step_type?: string; step_config?: unknown }> | null =
+        args.preloadedSteps ? args.preloadedSteps : null
+
+      // Run conversation handover update, AI config lookup, qualification lookup,
+      // and optional button step fetch (only if steps weren't preloaded) in parallel.
+      const [, aiConfig, qual, fetchedStepRows] = await Promise.all([
+        db
+          .from('conversations')
+          .update({
+            assigned_agent_id: null,
+            ai_autoreply_disabled: false,
+            ai_reply_count: 0,
+            ai_handoff_summary: handoffSummary,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', conversationId)
+          .eq('account_id', args.automation.account_id),
+        args.preload?.preloadedAiConfig !== undefined
+          ? Promise.resolve(args.preload.preloadedAiConfig)
+          : loadAiConfig(db, args.automation.account_id),
+        args.preload?.preloadedQualification
+          ? Promise.resolve(args.preload.preloadedQualification)
+          : loadOrCreateQualification(
+              db,
+              args.automation.account_id,
+              contactId,
+              conversationId,
+            ),
+        tapId && !stepRowsForButtons
+          ? Promise.resolve(
+              db
+                .from('automation_steps')
+                .select('step_type, step_config')
+                .eq('automation_id', args.automation.id),
+            )
+              .then((res) => (res.data as Array<{ step_type?: string; step_config?: unknown }> | null) ?? null)
+              .catch((err: unknown) => {
+                console.warn('[engine handover_to_ai] failed to resolve button title:', err)
+                return null
+              })
+          : Promise.resolve(null),
+      ])
+
       if (!aiConfig) return 'AI not configured'
       const profile = resolveEffectiveBusinessProfile(aiConfig, args.automation.account_id)
       const flowConfig = resolveEffectiveFlowConfig(aiConfig)
 
-      const tapId = args.context.interactive_reply_id
-      const msgText = (args.context.message_text || '').trim()
-
-      let resolvedButtonTitle: string | null = null
-      if (tapId) {
-        try {
-          const { data: stepRows } = await db
-            .from('automation_steps')
-            .select('step_type, step_config')
-            .eq('automation_id', args.automation.id)
-
-          if (stepRows) {
-            for (const s of stepRows) {
-              const cfg = s.step_config as Record<string, unknown> | null
-              if (s.step_type === 'send_buttons' || cfg?.kind === 'buttons') {
-                const buttons = (cfg?.buttons as Array<{ id?: string; title?: string }>) || []
-                const found = buttons.find((b) => b?.id === tapId)
-                if (found?.title) {
-                  resolvedButtonTitle = found.title
-                  break
-                }
-              } else if (s.step_type === 'send_list' || cfg?.kind === 'list') {
-                const sections = (cfg?.sections as Array<{ rows?: Array<{ id?: string; title?: string }> }>) || []
-                for (const sec of sections) {
-                  const found = (sec.rows || []).find((r) => r?.id === tapId)
-                  if (found?.title) {
-                    resolvedButtonTitle = found.title
-                    break
-                  }
-                }
-                if (resolvedButtonTitle) break
+      if (!stepRowsForButtons && fetchedStepRows) {
+        stepRowsForButtons = fetchedStepRows
+      }
+      if (tapId && stepRowsForButtons) {
+        for (const s of stepRowsForButtons) {
+          const stepCfg = s.step_config as Record<string, unknown> | null
+          if (s.step_type === 'send_buttons' || stepCfg?.kind === 'buttons') {
+            const buttons = (stepCfg?.buttons as Array<{ id?: string; title?: string }>) || []
+            const found = buttons.find((b) => b?.id === tapId)
+            if (found?.title) {
+              resolvedButtonTitle = found.title
+              break
+            }
+          } else if (s.step_type === 'send_list' || stepCfg?.kind === 'list') {
+            const sections = (stepCfg?.sections as Array<{ rows?: Array<{ id?: string; title?: string }> }>) || []
+            for (const sec of sections) {
+              const found = (sec.rows || []).find((r) => r?.id === tapId)
+              if (found?.title) {
+                resolvedButtonTitle = found.title
+                break
               }
             }
+            if (resolvedButtonTitle) break
           }
-        } catch (err) {
-          console.warn('[engine handover_to_ai] failed to resolve button title:', err)
         }
       }
 
@@ -1155,12 +1252,6 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
         (resolvedButtonTitle ? matchServiceFromCatalog(resolvedButtonTitle, profile.services) : null) ||
         (msgText ? matchServiceFromCatalog(msgText, profile.services) : null)
 
-      const qual = await loadOrCreateQualification(
-        db,
-        args.automation.account_id,
-        contactId,
-        conversationId,
-      )
       const flowState = deserializeFlowState(qual, flowConfig.preset)
 
       if (matched) {
@@ -1229,20 +1320,43 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
       }
 
       const hasService = Boolean(matched || flowState.selectedService)
-      await persistFlowState(
-        db,
-        qual.id,
-        flowState,
-        hasService ? 'LEAD_QUALIFIED' : 'REQUIREMENT_DISCOVERY',
-      )
+      const nextDbState = hasService ? 'LEAD_QUALIFIED' : 'REQUIREMENT_DISCOVERY'
+      const willDispatchAi = Boolean(msgText || tapId || resolvedButtonTitle)
 
-      if (msgText || tapId || resolvedButtonTitle) {
+      if (!willDispatchAi) {
+        await persistFlowState(db, qual.id, flowState, nextDbState)
+      }
+
+      if (willDispatchAi) {
+        const updatedQualification = {
+          ...qual,
+          state: nextDbState,
+          requested_service: flowState.selectedServiceName || null,
+          flow_state: flowState,
+        }
         await dispatchInboundToAiReply({
           accountId: args.automation.account_id,
           conversationId,
           contactId,
           configOwnerUserId: args.automation.user_id,
+          inboundMessageId: args.preload?.inboundMessageId,
           forceAiReply: true,
+          preloadedConfig: aiConfig,
+          preloadedContact: args.preload?.preloadedContact,
+          preloadedConversation: {
+            assigned_agent_id: null,
+            ai_autoreply_disabled: false,
+            ai_reply_count: 0,
+          },
+          preloadedCredentials: args.preload?.preloadedCredentials,
+          preloadedMessages: args.preload?.preloadedMessages,
+          preloadedBotMessages: args.preload?.preloadedBotMessages,
+          preloadedQualification: updatedQualification,
+          preloadedKnowledge: args.preload?.preloadedKnowledge,
+          preloadedQuota: args.preload?.preloadedQuota,
+          preloadedRateLimitOk: args.preload?.preloadedRateLimitOk,
+          deferredTasks: args.preload?.deferredTasks,
+          timingTrace: args.preload?.timingTrace,
         })
         if (args.tracker) {
           args.tracker.replied = true
@@ -1271,6 +1385,9 @@ async function runStep(step: AutomationStep, args: ExecuteArgs): Promise<string>
 async function resolveConversationId(args: ExecuteArgs): Promise<string> {
   const fromCtx = args.context.conversation_id
   if (fromCtx) {
+    if (args.preload?.conversationVerified) {
+      return fromCtx
+    }
     // Re-verify rather than trust the context. Dispatch already checks
     // a caller-supplied id, but a resumed run replays a context that
     // was persisted rows ago, and this is the last point before a

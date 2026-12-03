@@ -472,3 +472,71 @@ describe('dispatchInboundToAiReply — provider errors & outbound failures', () 
     errorSpy.mockRestore()
   })
 })
+
+describe('dispatchInboundToAiReply — preloaded fast path & structured latency logging', () => {
+  it('reuses preloaded state, forwards Meta credentials cleanly, collects deferredTasks, and logs telemetry without secrets', async () => {
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => {})
+    const deferredTasks: Promise<unknown>[] = []
+    h.generateReply.mockResolvedValue({ text: 'Sure, let us help!', handoff: false, usage: { promptTokens: 50, completionTokens: 20 } })
+
+    await dispatchInboundToAiReply({
+      ...ARGS,
+      configOwnerUserId: 'owner-user-1',
+      preloadedConfig: aiConfig({ apiKey: 'super-secret-ai-key-do-not-log' }),
+      preloadedConversation: {
+        assigned_agent_id: null,
+        ai_autoreply_disabled: false,
+        ai_reply_count: 1,
+      },
+      preloadedContact: { id: 'c-1', name: 'Test User', phone: '919999999999', wa_user_id: null },
+      preloadedCredentials: { phoneNumberId: 'pn-pre', accessToken: 'meta-secret-token-do-not-log' },
+      preloadedMessages: [{ role: 'user', content: 'Hi, tell me about AI chatbots' }],
+      preloadedBotMessages: [],
+      preloadedQuota: { allowed: true },
+      preloadedRateLimitOk: true,
+      preloadedKnowledge: ['Chatbots answer FAQs instantly.'],
+      deferredTasks,
+      timingTrace: { webhookArrivalWallMs: Date.now() - 250, sigMs: 2, tenantMs: 18, inboundDbMs: 40, flowsAutomationsMs: 30 },
+    })
+
+    // Skipped duplicate loaders completely
+    expect(h.loadAiConfig).not.toHaveBeenCalled()
+    expect(h.buildConversationContext).not.toHaveBeenCalled()
+    expect(h.retrieveKnowledge).not.toHaveBeenCalled()
+    expect(h.loadAccountMetaCredentials).not.toHaveBeenCalled()
+
+    // Typing indicator and outbound send both reused preloaded Meta credentials
+    expect(h.sendTypingIndicator).toHaveBeenCalledWith({
+      phoneNumberId: 'pn-pre',
+      accessToken: 'meta-secret-token-do-not-log',
+      messageId: 'wamid.inbound-1',
+    })
+    expect(h.engineSendText).toHaveBeenCalledWith(
+      expect.objectContaining({
+        accountId: 'acct-1',
+        userId: 'owner-user-1',
+        conversationId: 'conv-1',
+        contactId: 'contact-1',
+        aiGenerated: true,
+        conversationVerified: true,
+        preloadedCredentials: { phoneNumberId: 'pn-pre', accessToken: 'meta-secret-token-do-not-log' },
+      }),
+    )
+
+    // Structured latency telemetry emitted without secrets
+    const latencyLog = infoSpy.mock.calls
+      .map((c) => String(c[0]))
+      .find((line) => line.startsWith('[whatsapp-ai latency]'))
+    expect(latencyLog).toBeDefined()
+    expect(latencyLog).not.toContain('super-secret-ai-key-do-not-log')
+    expect(latencyLog).not.toContain('meta-secret-token-do-not-log')
+    const parsed = JSON.parse(latencyLog!.replace('[whatsapp-ai latency] ', ''))
+    expect(parsed.configLoadMs).toBe(0)
+    expect(parsed.knowledgeMs).toBe(0)
+    expect(parsed.e2eMs).toBeGreaterThanOrEqual(0)
+
+    await Promise.allSettled(deferredTasks)
+    expect(deferredTasks.length).toBeGreaterThanOrEqual(1)
+    infoSpy.mockRestore()
+  })
+})

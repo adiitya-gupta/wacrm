@@ -69,6 +69,18 @@ export async function loadAccountMetaCredentials(
   }
 }
 
+export interface MetaCredentials {
+  phoneNumberId: string
+  accessToken: string
+}
+
+export interface PreloadedContact {
+  id?: string
+  name?: string | null
+  phone?: string | null
+  wa_user_id?: string | null
+}
+
 interface SendTextEngineArgs {
   /** Account-level tenancy key. Drives contact + whatsapp_config
    *  lookups so a flow authored by user A still sends through the
@@ -85,6 +97,14 @@ interface SendTextEngineArgs {
    *  badges it as an AI reply. Only the auto-reply bot sets this;
    *  deterministic Flow/automation sends leave it false. */
   aiGenerated?: boolean
+  /** Pre-resolved contact from the inbound webhook to avoid a duplicate SELECT. */
+  preloadedContact?: PreloadedContact | null
+  /** Set true only when caller already verified conversation belongs to accountId. */
+  conversationVerified?: boolean
+  /** Pre-decrypted Meta credentials from the inbound webhook to avoid a duplicate DB SELECT + decrypt. */
+  preloadedCredentials?: MetaCredentials | null
+  /** Optional timing callback invoked as soon as Meta API acknowledges the send. */
+  onMetaAck?: (metaDurationMs: number) => void
 }
 
 /**
@@ -104,19 +124,39 @@ export async function engineSendText(
 ): Promise<{ whatsapp_message_id: string }> {
   const db = supabaseAdmin()
 
-  const { data: contact, error: contactErr } = await db
-    .from('contacts')
-    .select('id, phone, wa_user_id')
-    .eq('id', args.contactId)
-    .eq('account_id', args.accountId)
-    .maybeSingle()
-  if (contactErr || !contact) {
-    throw new Error(t('send.contactNotFound'))
-  }
+  // Resolve contact, conversation tenancy, and Meta credentials in parallel (or skip when preloaded)
+  const contactPromise =
+    args.preloadedContact &&
+    (args.preloadedContact.phone !== undefined || args.preloadedContact.wa_user_id !== undefined)
+      ? Promise.resolve({
+          id: args.preloadedContact.id || args.contactId,
+          phone: args.preloadedContact.phone ?? null,
+          wa_user_id: args.preloadedContact.wa_user_id ?? null,
+        })
+      : db
+          .from('contacts')
+          .select('id, phone, wa_user_id')
+          .eq('id', args.contactId)
+          .eq('account_id', args.accountId)
+          .maybeSingle()
+          .then(({ data, error }) => {
+            if (error || !data) throw new Error(t('send.contactNotFound'))
+            return data
+          })
 
-  // Same for the conversation the message lands in — see
-  // conversation-scope.ts (GHSA-m4fx-g6pr-hrw8).
-  await assertConversationInAccount(db, args.conversationId, args.accountId)
+  const convCheckPromise = args.conversationVerified
+    ? Promise.resolve()
+    : assertConversationInAccount(db, args.conversationId, args.accountId)
+
+  const credsPromise = args.preloadedCredentials
+    ? Promise.resolve(args.preloadedCredentials)
+    : loadAccountMetaCredentials(db, args.accountId)
+
+  const [contact, , creds] = await Promise.all([
+    contactPromise,
+    convCheckPromise,
+    credsPromise,
+  ])
 
   // Phone number, or the business-scoped user ID when Meta has never
   // given us a number for this customer (issue #519).
@@ -127,12 +167,9 @@ export async function engineSendText(
     )
   }
   const sanitized = sendTarget.target
+  const { phoneNumberId, accessToken } = creds
 
-  const { phoneNumberId, accessToken } = await loadAccountMetaCredentials(
-    db,
-    args.accountId,
-  )
-
+  const tMetaStart = performance.now()
   const attempt = async (phone: string): Promise<string> => {
     const r = await sendTextMessage({
       phoneNumberId,
@@ -160,33 +197,48 @@ export async function engineSendText(
     }
   }
   if (lastError) throw lastError
+  if (!waMessageId) {
+    throw new Error('WhatsApp API did not return a message confirmation ID')
+  }
+  args.onMetaAck?.(performance.now() - tMetaStart)
+
+  const nowIso = new Date().toISOString()
+  const postWrites: Promise<unknown>[] = [
+    Promise.resolve(
+      db.from('messages').insert({
+        conversation_id: args.conversationId,
+        sender_type: 'bot',
+        content_type: 'text',
+        content_text: args.text,
+        message_id: waMessageId,
+        status: 'sent',
+        ai_generated: args.aiGenerated ?? false,
+      }),
+    ).then(({ error: msgErr }) => {
+      if (msgErr) {
+        throw new Error(t('send.dbInsertFailed', { message: msgErr.message }))
+      }
+    }),
+    Promise.resolve(
+      db
+        .from('conversations')
+        .update({
+          last_message_text: args.text,
+          last_message_at: nowIso,
+          updated_at: nowIso,
+        })
+        .eq('id', args.conversationId)
+        .eq('account_id', args.accountId),
+    ),
+  ]
 
   if (sendTarget.isPhone && workingPhone !== sanitized) {
-    await db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)
+    postWrites.push(
+      Promise.resolve(db.from('contacts').update({ phone: workingPhone }).eq('id', contact.id)),
+    )
   }
 
-  const { error: msgErr } = await db.from('messages').insert({
-    conversation_id: args.conversationId,
-    sender_type: 'bot',
-    content_type: 'text',
-    content_text: args.text,
-    message_id: waMessageId,
-    status: 'sent',
-    ai_generated: args.aiGenerated ?? false,
-  })
-  if (msgErr) {
-    throw new Error(t('send.dbInsertFailed', { message: msgErr.message }))
-  }
-
-  await db
-    .from('conversations')
-    .update({
-      last_message_text: args.text,
-      last_message_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    })
-    .eq('id', args.conversationId)
-    .eq('account_id', args.accountId)
+  await Promise.all(postWrites)
 
   return { whatsapp_message_id: waMessageId }
 }

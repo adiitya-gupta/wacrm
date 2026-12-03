@@ -4,6 +4,7 @@ import type {
   AiBusinessProfile,
   AiConversationFlowConfig,
   AiMessageTemplates,
+  AiUsage,
   ChatMessage,
   DeterministicFlowState,
   FlowPresetType,
@@ -32,7 +33,7 @@ import {
 import { bookMeeting, cancelMeeting } from '@/lib/scheduling/booking'
 import { generateReply } from './generate'
 import { dispatchAiOutcomeEvent } from './events'
-import type { TimeSlot } from '@/types/meetings'
+import type { SchedulingSettings, TimeSlot } from '@/types/meetings'
 
 export interface FlowManagerArgs {
   db: SupabaseClient
@@ -43,6 +44,12 @@ export interface FlowManagerArgs {
   config: AiConfig
   contactName?: string | null
   contactPhone?: string | null
+  preloadedQualification?: LeadQualificationRecord | null
+  preloadedSettings?: SchedulingSettings | null
+  knowledge?: string[]
+  deferPersist?: boolean
+  maxTokens?: number
+  onLlmTiming?: (t: { promptBuildMs: number; llmMs: number; promptChars: number }) => void
 }
 
 export interface FlowManagerResult {
@@ -51,6 +58,8 @@ export interface FlowManagerResult {
   state: DeterministicFlowState
   bookedMeetingId?: string
   leadSummary?: string
+  usage?: AiUsage | null
+  pendingPersist?: Promise<void>
 }
 
 // Regex patterns for intent detection
@@ -342,6 +351,19 @@ export function formatPricingPackages(
     .join('\n\n')
 }
 
+const SCHEDULING_CUE_REGEX =
+  /\b(cancel|reschedule|tomorrow|today|tonight|monday|tuesday|wednesday|thursday|friday|saturday|sunday|am|pm|slot|book|schedule|meeting|call|appointment|\d{1,2}[:.]\d{2})\b/i
+
+function compactMessagesForPrompt(messages: ChatMessage[]): ChatMessage[] {
+  if (messages.length <= 4) return messages
+  const cutoff = messages.length - 4
+  return messages.map((m, idx) =>
+    idx < cutoff && m.content.length > 350
+      ? { ...m, content: `${m.content.slice(0, 347)}...` }
+      : m,
+  )
+}
+
 /**
  * Core Multi-Tenant Deterministic Conversation Flow Manager.
  */
@@ -354,22 +376,45 @@ export async function processConversationFlow(
   const flowConfig = resolveEffectiveFlowConfig(config)
   const templates = config.messageTemplates || DEFAULT_AI_MESSAGE_TEMPLATES
 
-  // 1. Load or initialize qualification / flow state
-  const qualificationRecord = await loadOrCreateQualification(
-    db,
-    accountId,
-    contactId,
-    conversationId,
-  )
-
-  const settings = await loadSchedulingSettings(db, accountId)
-  const tz = settings.timezone || 'Asia/Kolkata'
+  // 1. Load or initialize qualification / flow state (skip DB round-trip when preloaded)
+  const qualificationRecord =
+    args.preloadedQualification ??
+    (await loadOrCreateQualification(db, accountId, contactId, conversationId))
 
   // Deserialize deterministic state
   const state: DeterministicFlowState = deserializeFlowState(
     qualificationRecord,
     flowConfig.preset,
   )
+
+  let cachedSettings: SchedulingSettings | null = args.preloadedSettings ?? null
+  const getSettings = async (): Promise<SchedulingSettings> => {
+    if (cachedSettings) return cachedSettings
+    cachedSettings = await loadSchedulingSettings(db, accountId)
+    return cachedSettings
+  }
+
+  const persistResultState = async (
+    dbState: string,
+    proposedSlots?: TimeSlot[],
+    meetingId?: string,
+  ): Promise<{ pending?: Promise<void> }> => {
+    const p = persistFlowState(
+      db,
+      qualificationRecord.id,
+      state,
+      dbState,
+      proposedSlots,
+      meetingId,
+    ).catch((err) => {
+      console.warn('[flow-manager] persistFlowState error:', err)
+    })
+    if (args.deferPersist) {
+      return { pending: p }
+    }
+    await p
+    return {}
+  }
 
   // Synchronize state.selectedService and state.selectedServiceName with the tenant's authoritative catalog.
   // Purge any stale or obsolete service (e.g. from an old fallback 'General Consultation & Services' or previous test)
@@ -516,7 +561,16 @@ export async function processConversationFlow(
     }
   }
 
-  // 4. Parse dates, times, and meeting intent
+  // 4. Parse dates, times, and meeting intent (lazy-load scheduling settings only on scheduling cues)
+  const needsTzForParsing =
+    Boolean(cachedSettings) ||
+    state.currentStage === 'SLOT_SELECTION' ||
+    state.currentStage === 'CONFIRM_BOOK' ||
+    (Boolean(qualificationRecord.meeting_id) && /\b(cancel|reschedule)\b/i.test(userText)) ||
+    SCHEDULING_CUE_REGEX.test(userText)
+  const parsedSettings = needsTzForParsing ? await getSettings() : null
+  const tz = parsedSettings?.timezone || 'Asia/Kolkata'
+
   const nlpResult = parseNaturalDateTime(userText, now, tz)
 
   // Handle meeting cancellation
@@ -541,17 +595,19 @@ export async function processConversationFlow(
 
   // Handle meeting reschedule
   if (nlpResult.isReschedule && qualificationRecord.meeting_id) {
-    const slots = await getAvailableSlots(db, accountId, { limit: 3 })
+    const activeSettings = await getSettings()
+    const slots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
     const formattedSlots = formatSlotsForWhatsApp(slots)
     state.currentStage = 'SLOT_SELECTION'
 
-    await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', slots)
+    const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', slots)
 
     return {
       text: `I'd be happy to reschedule! Here are the next available slots:\n\n${formattedSlots}\n\nWhich slot works best for you? (You can also propose another date and time).`,
       handoff: false,
       state,
       leadSummary: buildLeadSummary(state, profile),
+      pendingPersist,
     }
   }
 
@@ -564,6 +620,8 @@ export async function processConversationFlow(
       qualificationRecord.proposed_slots.length > 0)
 
   if (isSchedulingStage) {
+    const activeSettings = await getSettings()
+    const activeTz = activeSettings.timezone || 'Asia/Kolkata'
     // 5A. Prospect chose one of proposed numbered slots (e.g. "1", "2")
     if (
       nlpResult.selectedOptionIndex !== undefined &&
@@ -585,16 +643,18 @@ export async function processConversationFlow(
           profile,
           templates,
           contactName,
+          settings: activeSettings,
         })
       } else {
-        const altSlots = await getAvailableSlots(db, accountId, { limit: 3 })
+        const altSlots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
         const formatted = formatSlotsForWhatsApp(altSlots)
-        await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', altSlots)
+        const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', altSlots)
         return {
           text: `That slot was just booked! Here are other open slots:\n\n${formatted}\n\nWhich one works for you?`,
           handoff: false,
           state,
           leadSummary: buildLeadSummary(state, profile),
+          pendingPersist,
         }
       }
     }
@@ -606,13 +666,13 @@ export async function processConversationFlow(
       state.pendingBooking.selectedSlot
     ) {
       const slotStart = new Date(state.pendingBooking.selectedSlot)
-      const slotEnd = new Date(slotStart.getTime() + (settings.meeting_duration_minutes || 15) * 60 * 1000)
+      const slotEnd = new Date(slotStart.getTime() + (activeSettings.meeting_duration_minutes || 15) * 60 * 1000)
       const chosenSlot = {
         startTime: slotStart.toISOString(),
         endTime: slotEnd.toISOString(),
-        formattedDate: slotStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: tz }),
-        formattedTime: slotStart.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: tz }),
-        timezone: tz,
+        formattedDate: slotStart.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: activeTz }),
+        formattedTime: slotStart.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: activeTz }),
+        timezone: activeTz,
       }
 
       const isFree = await isSlotAvailable(db, accountId, chosenSlot.startTime, chosenSlot.endTime)
@@ -628,6 +688,7 @@ export async function processConversationFlow(
           profile,
           templates,
           contactName,
+          settings: activeSettings,
         })
       }
     }
@@ -635,13 +696,13 @@ export async function processConversationFlow(
     // 5C. Prospect specified both Date and Time
     if (nlpResult.hasExplicitDate && nlpResult.hasExplicitTime && nlpResult.date) {
       const start = nlpResult.date
-      const end = new Date(start.getTime() + (settings.meeting_duration_minutes || 15) * 60 * 1000)
+      const end = new Date(start.getTime() + (activeSettings.meeting_duration_minutes || 15) * 60 * 1000)
       const candidateSlot = {
         startTime: start.toISOString(),
         endTime: end.toISOString(),
-        formattedDate: start.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: tz }),
-        formattedTime: start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: tz }),
-        timezone: tz,
+        formattedDate: start.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', timeZone: activeTz }),
+        formattedTime: start.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true, timeZone: activeTz }),
+        timezone: activeTz,
       }
 
       const isFree = await isSlotAvailable(db, accountId, candidateSlot.startTime, candidateSlot.endTime)
@@ -651,24 +712,26 @@ export async function processConversationFlow(
         state.pendingBooking.preferredDate = nlpResult.dateStr || null
         state.pendingBooking.preferredTime = nlpResult.timeStr || null
 
-        await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', [candidateSlot])
+        const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', [candidateSlot])
 
         return {
-          text: `Good news! ${candidateSlot.formattedDate} at ${candidateSlot.formattedTime} (${tz}) is available for a ${settings.meeting_duration_minutes || 15}-minute consultation. 🙌\n\nShall I go ahead and book that for you?`,
+          text: `Good news! ${candidateSlot.formattedDate} at ${candidateSlot.formattedTime} (${activeTz}) is available for a ${activeSettings.meeting_duration_minutes || 15}-minute consultation. 🙌\n\nShall I go ahead and book that for you?`,
           handoff: false,
           state,
           leadSummary: buildLeadSummary(state, profile),
+          pendingPersist,
         }
       } else {
-        const altSlots = await getAvailableSlots(db, accountId, { limit: 3 })
+        const altSlots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
         const formatted = formatSlotsForWhatsApp(altSlots)
-        await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', altSlots)
+        const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', altSlots)
 
         return {
           text: `That particular time is already booked. Here are the closest available slots:\n\n${formatted}\n\nWhich slot works best for you?`,
           handoff: false,
           state,
           leadSummary: buildLeadSummary(state, profile),
+          pendingPersist,
         }
       }
     }
@@ -676,12 +739,13 @@ export async function processConversationFlow(
     // 5D. Prospect declined slot in scheduling
     if (nlpResult.isNegative || isNegativeResponse(userText)) {
       state.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
-      await persistFlowState(db, qualificationRecord.id, state, 'LEAD_QUALIFIED')
+      const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
       return {
         text: `No worries at all! Would you prefer to explore our pricing options instead, or suggest another day that suits you better?`,
         handoff: false,
         state,
         leadSummary: buildLeadSummary(state, profile),
+        pendingPersist,
       }
     }
   }
@@ -714,14 +778,16 @@ export async function processConversationFlow(
       if (state.consultationRequested || lowerUserText.includes('consult')) {
         state.consultationRequested = true
         state.currentStage = 'SLOT_SELECTION'
-        const slots = await getAvailableSlots(db, accountId, { limit: 3 })
+        const activeSettings = await getSettings()
+        const slots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
         const formattedSlots = formatSlotsForWhatsApp(slots)
-        await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', slots)
+        const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', slots)
         return {
           text: `${apology} Let's get your consultation scheduled for your ${correctedService.name} project:\n\n${formattedSlots}\n\nWhich slot works best, or let us know a day/time that suits you!`,
           handoff: false,
           state,
           leadSummary: buildLeadSummary(state, profile),
+          pendingPersist,
         }
       }
 
@@ -729,22 +795,24 @@ export async function processConversationFlow(
         state.currentStage = 'STAGE_C_PRICING'
         state.pricingDiscussed = true
         const pricingInfo = formatPricingPackages(profile.pricingPackages, state.selectedService)
-        await persistFlowState(db, qualificationRecord.id, state, 'LEAD_QUALIFIED')
+        const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
         return {
           text: `${apology}\n\nHere are our pricing options for ${correctedService.name}:\n\n${pricingInfo}\n\nWould you like to schedule a quick 15-minute consultation to tailor this to your requirements?`,
           handoff: false,
           state,
           leadSummary: buildLeadSummary(state, profile),
+          pendingPersist,
         }
       }
 
       // Default correction response: continue without restarting Stage B introduction
-      await persistFlowState(db, qualificationRecord.id, state, 'REQUIREMENT_DISCOVERY')
+      const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
       return {
         text: `${apology} Would you like to explore our pricing options or schedule a quick consultation to discuss your requirements?`,
         handoff: false,
         state,
         leadSummary: buildLeadSummary(state, profile),
+        pendingPersist,
       }
     }
   }
@@ -831,9 +899,10 @@ export async function processConversationFlow(
   // Rule: If customer has already requested consultation, move to Stage D immediately!
   if (state.consultationRequested && !state.pendingBooking.selectedSlot && state.currentStage !== 'MEETING_BOOKED') {
     state.currentStage = 'SLOT_SELECTION'
-    const slots = await getAvailableSlots(db, accountId, { limit: 3 })
+    const activeSettings = await getSettings()
+    const slots = await getAvailableSlots(db, accountId, { limit: 3, settings: activeSettings })
     const formattedSlots = formatSlotsForWhatsApp(slots)
-    await persistFlowState(db, qualificationRecord.id, state, 'SLOT_SELECTION', slots)
+    const { pending: pendingPersist } = await persistResultState('SLOT_SELECTION', slots)
 
     const detailPrompt = renderTemplate(
       getEffectiveTemplate(templates, 'booking_detail_collection'),
@@ -854,6 +923,7 @@ export async function processConversationFlow(
       handoff: false,
       state,
       leadSummary: buildLeadSummary(state, profile),
+      pendingPersist,
     }
   }
 
@@ -873,7 +943,7 @@ export async function processConversationFlow(
       },
     )
 
-    await persistFlowState(db, qualificationRecord.id, state, 'LEAD_QUALIFIED')
+    const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
 
     void dispatchAiOutcomeEvent(db, {
       type: 'lead_qualified',
@@ -891,6 +961,7 @@ export async function processConversationFlow(
       handoff: false,
       state,
       leadSummary: buildLeadSummary(state, profile),
+      pendingPersist,
     }
   }
 
@@ -939,13 +1010,14 @@ export async function processConversationFlow(
       reply = `Great choice! Thanks for your interest in our ${serviceName} services.${desc}\n\nWhat are you looking to ${goalVerb} in your business right now?\n1. Explore pricing\n2. Book a consultation`
     }
 
-    await persistFlowState(db, qualificationRecord.id, state, 'REQUIREMENT_DISCOVERY')
+    const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
 
     return {
       text: reply,
       handoff: false,
       state,
       leadSummary: buildLeadSummary(state, profile),
+      pendingPersist,
     }
   }
 
@@ -958,13 +1030,14 @@ export async function processConversationFlow(
     const greeting = effectiveContactName ? `Thanks ${effectiveContactName}!` : 'Thank you!'
     const text = `${greeting} I've noted your work email (${emailDisplay}). Which of our core services would make the biggest difference for your business right now?\n\n${serviceList}\n\nOr let me know if you would like to explore pricing or schedule a call!`
 
-    await persistFlowState(db, qualificationRecord.id, state, 'REQUIREMENT_DISCOVERY')
+    const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
 
     return {
       text,
       handoff: false,
       state,
       leadSummary: buildLeadSummary(state, profile),
+      pendingPersist,
     }
   }
 
@@ -978,13 +1051,14 @@ export async function processConversationFlow(
       const text = `${greeting} We can certainly help. Which of our core services would make the biggest difference for you right now?\n\n${serviceList}\n\nOr let me know if you would like to explore pricing or schedule a call!`
 
       state.currentStage = 'STAGE_A_UNDERSTAND'
-      await persistFlowState(db, qualificationRecord.id, state, 'REQUIREMENT_DISCOVERY')
+      const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
 
       return {
         text,
         handoff: false,
         state,
         leadSummary: buildLeadSummary(state, profile),
+        pendingPersist,
       }
     } else {
       // Service is already selected and discovery limit reached: wrap up discovery and present next steps (never repeat the 6-service menu!)
@@ -992,12 +1066,13 @@ export async function processConversationFlow(
       const text = `${greeting} I have a good understanding of your requirements for ${state.selectedServiceName}. Would you like to explore our pricing packages or book a consultation call with our team?`
       state.optionsOffered = ['1. Explore pricing', '2. Book a consultation']
       state.currentStage = 'STAGE_B_ACKNOWLEDGE_SERVICE'
-      await persistFlowState(db, qualificationRecord.id, state, 'LEAD_QUALIFIED')
+      const { pending: pendingPersist } = await persistResultState('LEAD_QUALIFIED')
       return {
         text,
         handoff: false,
         state,
         leadSummary: buildLeadSummary(state, profile),
+        pendingPersist,
       }
     }
   }
@@ -1011,19 +1086,28 @@ export async function processConversationFlow(
   }
 
   // Ask focused discovery question via LLM within Stage A boundaries
+  const promptStart = Date.now()
   const systemPrompt = buildFlowSystemPrompt({
     profile,
     flowConfig,
     state,
     contactName: effectiveContactName,
     basePrompt: config.systemPrompt,
+    knowledge: args.knowledge,
   })
+  const compactMessages = compactMessagesForPrompt(messages)
+  const promptBuildMs = Date.now() - promptStart
 
+  const llmStart = Date.now()
   const gen = await generateReply({
     config,
     systemPrompt,
-    messages,
+    messages: compactMessages,
+    maxTokens: args.maxTokens,
   })
+  const llmMs = Date.now() - llmStart
+  args.onLlmTiming?.({ promptBuildMs, llmMs, promptChars: systemPrompt.length })
+
   const generatedText = gen.text
   let genHandoff = gen.handoff
 
@@ -1034,13 +1118,15 @@ export async function processConversationFlow(
   state.discoveryQuestionsAsked += 1
   state.lastQuestionAsked = generatedText
 
-  await persistFlowState(db, qualificationRecord.id, state, 'REQUIREMENT_DISCOVERY')
+  const { pending: pendingPersist } = await persistResultState('REQUIREMENT_DISCOVERY')
 
   return {
     text: generatedText.replace(HANDOFF_SENTINEL, '').trim(),
     handoff: genHandoff,
     state,
     leadSummary: buildLeadSummary(state, profile),
+    usage: gen.usage,
+    pendingPersist,
   }
 }
 
@@ -1064,6 +1150,7 @@ async function executeCalendarBooking(args: {
   profile: AiBusinessProfile
   templates: AiMessageTemplates
   contactName?: string | null
+  settings?: SchedulingSettings
 }): Promise<FlowManagerResult> {
   const {
     db,
@@ -1076,6 +1163,7 @@ async function executeCalendarBooking(args: {
     profile,
     templates,
     contactName,
+    settings,
   } = args
 
   const idempotencyKey = `flow_bcast_${conversationId}_${new Date(chosenSlot.startTime).getTime()}`
@@ -1140,7 +1228,7 @@ async function executeCalendarBooking(args: {
   }
 
   // Booking failed or slot raced away
-  const altSlots = await getAvailableSlots(db, accountId, { limit: 3 })
+  const altSlots = await getAvailableSlots(db, accountId, { limit: 3, settings })
   const formatted = formatSlotsForWhatsApp(altSlots)
   state.currentStage = 'SLOT_SELECTION'
 
@@ -1169,6 +1257,13 @@ export interface LeadQualificationRecord {
   [key: string]: unknown
 }
 
+const FLOW_STATE_SCHEMA_RETRY_TTL_MS = 5 * 60 * 1000
+let flowStateColumnCache: { supported: boolean; checkedAt: number } | null = null
+
+export function __resetFlowStateColumnCacheForTests(): void {
+  flowStateColumnCache = null
+}
+
 /**
  * Persist deterministic state with backward-compatible fallback to qualification_notes.
  */
@@ -1183,13 +1278,22 @@ export async function persistFlowState(
   const summary = `${state.selectedServiceName ? `Service: ${state.selectedServiceName} | ` : ''}Stage: ${state.currentStage}`
   const notes = `${summary}\n---\n${JSON.stringify(state)}`
 
+  const now = Date.now()
+  const skipFlowState =
+    flowStateColumnCache !== null &&
+    !flowStateColumnCache.supported &&
+    now - flowStateColumnCache.checkedAt < FLOW_STATE_SCHEMA_RETRY_TTL_MS
+
   const payload: Record<string, unknown> = {
     state: dbState,
     requested_service: state.selectedServiceName || null,
     qualification_notes: notes,
-    flow_state: state,
     last_interaction_at: new Date().toISOString(),
     updated_at: new Date().toISOString(),
+  }
+
+  if (!skipFlowState) {
+    payload.flow_state = state
   }
 
   if (proposedSlots) {
@@ -1202,14 +1306,18 @@ export async function persistFlowState(
     payload.selected_slot = state.pendingBooking.selectedSlot
   }
 
-  // Attempt update with flow_state column
   const { error } = await db
     .from('ai_lead_qualifications')
     .update(payload)
     .eq('id', qualificationId)
 
-  // If column flow_state doesn't exist yet on DB, retry without it (backward compatibility)
-  if (error && (error.code === '42703' || error.message?.includes('flow_state'))) {
+  if (!skipFlowState && !error) {
+    flowStateColumnCache = { supported: true, checkedAt: now }
+  }
+
+  // If column flow_state doesn't exist yet on DB, cache and retry without it
+  if (error && !skipFlowState && (error.code === '42703' || error.message?.includes('flow_state'))) {
+    flowStateColumnCache = { supported: false, checkedAt: now }
     delete payload.flow_state
     await db
       .from('ai_lead_qualifications')
@@ -1329,8 +1437,22 @@ function buildFlowSystemPrompt(args: {
   state: DeterministicFlowState
   contactName?: string | null
   basePrompt?: string | null
+  knowledge?: string[]
 }): string {
-  const { profile, flowConfig, state, contactName, basePrompt } = args
+  const { profile, flowConfig, state, contactName, basePrompt, knowledge } = args
+
+  const servicesBlock = state.selectedServiceName
+    ? [
+        `## OTHER SERVICES AVAILABLE (ONLY IF CUSTOMER ASKS TO SWITCH):`,
+        profile.services
+          .filter((s) => s.name.toLowerCase() !== state.selectedServiceName!.toLowerCase())
+          .map((s) => s.name)
+          .join(', ') || 'None',
+      ]
+    : [
+        `## SERVICES OFFERED:`,
+        ...profile.services.map((s) => `- ${s.name}: ${s.description}`),
+      ]
 
   const parts = [
     `You are the official conversational sales & solutions advisor for ${profile.businessName}.`,
@@ -1348,8 +1470,7 @@ function buildFlowSystemPrompt(args: {
     '5. DO NOT INVENT PRICES OR BOOKINGS: Only discuss verified pricing packages or offer consultations. Never make up discounts or false availability.',
     '6. CONCISE: WhatsApp messages must be short (2 to 4 sentences).',
     '',
-    `## SERVICES OFFERED:`,
-    ...profile.services.map((s) => `- ${s.name}: ${s.description}`),
+    ...servicesBlock,
   ]
 
   if (state.selectedServiceName) {
@@ -1372,6 +1493,12 @@ function buildFlowSystemPrompt(args: {
       `  2. DO NOT replace or substitute "${state.selectedServiceName}" with any other service or general consultation.`,
       `  3. Acknowledge their requirement in the context of ${state.selectedServiceName}, explain relevant configured capabilities and benefits, and ask exactly ONE relevant follow-up question (such as expected message volume, peak traffic, current systems/tools, or specific business use case) to understand their setup.`,
       `  4. If they ask about pricing or quote, explain that pricing depends on scope and workflow requirements, reference any configured pricing rules, and offer a consultation.`,
+    )
+  }
+
+  if (knowledge && knowledge.length > 0) {
+    parts.push(
+      `\n## RELEVANT KNOWLEDGE BASE EXCERPTS:\n${knowledge.map((k, i) => `[${i + 1}] ${k}`).join('\n')}`,
     )
   }
 

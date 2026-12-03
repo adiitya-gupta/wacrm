@@ -33,18 +33,53 @@ export async function checkAccountQuota(
   delta = 1
 ): Promise<QuotaCheckResult> {
   try {
-    // 1. Fetch account subscription status
-    let sub: AccountSubscriptionRow | null = null;
-    try {
-      const res = await db
-        .from('subscriptions')
-        .select('plan_id, status, current_period_end')
-        .eq('account_id', accountId)
-        .maybeSingle();
-      sub = res.data;
-    } catch {
-      sub = null;
-    }
+    const period = getCurrentBillingPeriod();
+
+    // Run subscription check and resource usage lookup in parallel (saves 1 RTT)
+    const subPromise = (async (): Promise<AccountSubscriptionRow | null> => {
+      try {
+        const res = await db
+          .from('subscriptions')
+          .select('plan_id, status, current_period_end')
+          .eq('account_id', accountId)
+          .maybeSingle();
+        return res.data as AccountSubscriptionRow | null;
+      } catch {
+        return null;
+      }
+    })();
+
+    const resourcePromise = (async (): Promise<number> => {
+      try {
+        if (resource === 'messages' || resource === 'ai_tokens') {
+          const col = resource === 'messages' ? 'messages_count' : 'ai_tokens_count';
+          const res = await db
+            .from('account_usage_metrics')
+            .select(col)
+            .eq('account_id', accountId)
+            .eq('billing_period', period)
+            .maybeSingle();
+          const val = (res.data as Record<string, unknown> | null)?.[col];
+          return typeof val === 'number' ? val : 0;
+        }
+        if (resource === 'contacts') {
+          const res = await db
+            .from('contacts')
+            .select('*', { count: 'exact', head: true })
+            .eq('account_id', accountId);
+          return res.error ? 0 : res.count || 0;
+        }
+        const res = await db
+          .from('profiles')
+          .select('*', { count: 'exact', head: true })
+          .eq('account_id', accountId);
+        return res.error ? 1 : res.count || 1;
+      } catch {
+        return resource === 'team_members' ? 1 : 0;
+      }
+    })();
+
+    const [sub, current] = await Promise.all([subPromise, resourcePromise]);
 
     const planId = (sub?.plan_id as PlanTier) || 'starter';
     const plan = getPlanDetails(planId);
@@ -60,23 +95,7 @@ export async function checkAccountQuota(
       };
     }
 
-    // 2. Resource-specific quota checks
-    const period = getCurrentBillingPeriod();
-
     if (resource === 'messages') {
-      let current = 0;
-      try {
-        const { data: metrics } = await db
-          .from('account_usage_metrics')
-          .select('messages_count')
-          .eq('account_id', accountId)
-          .eq('billing_period', period)
-          .maybeSingle();
-        current = typeof metrics?.messages_count === 'number' ? metrics.messages_count : 0;
-      } catch {
-        current = 0;
-      }
-
       const quota = plan.monthly_messages_quota;
       if (current + delta > quota) {
         return {
@@ -90,19 +109,6 @@ export async function checkAccountQuota(
     }
 
     if (resource === 'ai_tokens') {
-      let current = 0;
-      try {
-        const { data: metrics } = await db
-          .from('account_usage_metrics')
-          .select('ai_tokens_count')
-          .eq('account_id', accountId)
-          .eq('billing_period', period)
-          .maybeSingle();
-        current = typeof metrics?.ai_tokens_count === 'number' ? metrics.ai_tokens_count : 0;
-      } catch {
-        current = 0;
-      }
-
       const quota = plan.ai_tokens_quota;
       if (current + delta > quota) {
         return {
@@ -116,17 +122,6 @@ export async function checkAccountQuota(
     }
 
     if (resource === 'contacts') {
-      let current = 0;
-      try {
-        const { count, error } = await db
-          .from('contacts')
-          .select('*', { count: 'exact', head: true })
-          .eq('account_id', accountId);
-        current = error ? 0 : (count || 0);
-      } catch {
-        current = 0;
-      }
-
       const quota = plan.contacts_quota;
       if (current + delta > quota) {
         return {
@@ -140,17 +135,6 @@ export async function checkAccountQuota(
     }
 
     if (resource === 'team_members') {
-      let current = 1;
-      try {
-        const { count, error } = await db
-          .from('profiles')
-          .select('*', { count: 'exact', head: true })
-          .eq('account_id', accountId);
-        current = error ? 1 : (count || 1);
-      } catch {
-        current = 1;
-      }
-
       const quota = plan.team_members_quota;
       if (current + delta > quota) {
         return {

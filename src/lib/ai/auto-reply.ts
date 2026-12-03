@@ -3,19 +3,34 @@ import { loadAiConfig } from './config'
 import { buildConversationContext } from './context'
 import { retrieveKnowledge } from './knowledge'
 import { generateReply } from './generate'
-import { buildSystemPrompt } from './defaults'
+import { buildSystemPrompt, autoReplyMaxOutputTokens } from './defaults'
 import { buildHandoffSummary } from './handoff'
 import { logAiUsage } from './usage'
 import { latestUserMessage } from './query'
-import type { AiUsage, ConversationMode } from './types'
+import type { AiConfig, AiUsage, ChatMessage, ConversationMode } from './types'
 import {
   engineSendText,
   loadAccountMetaCredentials,
+  type MetaCredentials,
+  type PreloadedContact,
 } from '@/lib/flows/meta-send'
 import { sendTypingIndicator } from '@/lib/whatsapp/meta-api'
 import { checkRateLimit, RATE_LIMITS } from '@/lib/rate-limit'
 import { checkAccountQuota, incrementAccountUsage } from '@/lib/billing/quota'
-import { processConversationFlow } from './flow-manager'
+import {
+  processConversationFlow,
+  type LeadQualificationRecord,
+} from './flow-manager'
+
+export interface AutoReplyTimingTrace {
+  webhookArrivalWallMs?: number
+  webhookPerfStartMs?: number
+  sigMs?: number
+  tenantMs?: number
+  inboundDbMs?: number
+  flowsAutomationsMs?: number
+  [key: string]: number | undefined
+}
 
 interface DispatchArgs {
   /** Tenancy key — drives config, contact, and whatsapp_config lookups. */
@@ -39,6 +54,26 @@ interface DispatchArgs {
   conversationMode?: ConversationMode
   /** When true, forces AI generation even in automation_first mode (used by Handover to AI action) */
   forceAiReply?: boolean
+  /** Optional preloaded state from webhook/automation engine to eliminate redundant DB round-trips */
+  preloadedConfig?: AiConfig | null
+  preloadedContact?: PreloadedContact | null
+  preloadedConversation?: {
+    assigned_agent_id?: string | null
+    ai_autoreply_disabled?: boolean | null
+    ai_reply_count?: number | null
+  } | null
+  preloadedCredentials?: MetaCredentials | null
+  preloadedMessages?: ChatMessage[] | null
+  preloadedBotMessages?: Array<{ id: string; content_text: string | null; created_at: string }> | null
+  preloadedQualification?: LeadQualificationRecord | null
+  preloadedKnowledge?: string[] | null
+  preloadedQuota?: { allowed: boolean; reason?: string } | null
+  preloadedRateLimitOk?: boolean | null
+  preloadedAutomations?: Array<{ id: string; trigger_type?: string | null; trigger_config?: unknown }> | null
+  /** Optional collector for non-blocking background telemetry/writes awaited by after() */
+  deferredTasks?: Promise<unknown>[]
+  /** Optional stage timing collector for structured E2E latency telemetry */
+  timingTrace?: AutoReplyTimingTrace
 }
 
 /**
@@ -87,44 +122,93 @@ export async function dispatchInboundToAiReply(
     automationReplied,
     conversationMode: callerMode,
     forceAiReply,
+    preloadedConfig,
+    preloadedContact,
+    preloadedConversation,
+    preloadedCredentials,
+    preloadedMessages,
+    preloadedBotMessages,
+    preloadedQualification,
+    preloadedKnowledge,
+    preloadedQuota,
+    preloadedRateLimitOk,
+    preloadedAutomations,
+    deferredTasks,
+    timingTrace,
   } = args
 
   try {
-    const db = supabaseAdmin()
-
-    const config = await loadAiConfig(db, accountId)
-    if (!config || !config.autoReplyEnabled) {
-      console.info(`[ai auto-reply] skipping: account ${accountId} auto-reply is disabled or config missing`)
-      return
-    }
-
     if (automationReplied) {
       console.info(`[ai auto-reply] skipping: message was already answered by an automation`)
       return
     }
 
-    // Fetch conversation state, recent bot messages for lifecycle & loop protection,
-    // message context, token quota, and contact info in parallel
-    const [convRes, botMsgsRes, messages, tokenQuota, contactRes] = await Promise.all([
-      db
-        .from('conversations')
-        .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
-        .eq('id', conversationId)
-        .maybeSingle(),
-      db
-        .from('messages')
-        .select('id, content_text, created_at')
-        .eq('conversation_id', conversationId)
-        .eq('sender_type', 'bot')
-        .order('created_at', { ascending: false })
-        .limit(10),
-      buildConversationContext(db, conversationId),
-      checkAccountQuota(db, accountId, 'ai_tokens'),
-      db
-        .from('contacts')
-        .select('name, phone')
-        .eq('id', contactId)
-        .maybeSingle(),
+    const db = supabaseAdmin()
+
+    const tConfigStart = performance.now()
+    const config =
+      preloadedConfig !== undefined
+        ? preloadedConfig
+        : await loadAiConfig(db, accountId)
+    const configLoadMs = performance.now() - tConfigStart
+
+    if (!config || !config.autoReplyEnabled) {
+      console.info(`[ai auto-reply] skipping: account ${accountId} auto-reply is disabled or config missing`)
+      return
+    }
+
+    // Fetch any un-preloaded conversation/context/quota/contact/rate-limit/knowledge in a single parallel batch
+    const preloadedUserMsg =
+      preloadedMessages && preloadedMessages.length > 0
+        ? latestUserMessage(preloadedMessages)
+        : null
+
+    const [
+      convRes,
+      botMsgsRes,
+      messages,
+      tokenQuota,
+      contactRes,
+      acctLimit,
+      prefetchedKnowledge,
+    ] = await Promise.all([
+      preloadedConversation
+        ? Promise.resolve({ data: preloadedConversation, error: null })
+        : db
+            .from('conversations')
+            .select('assigned_agent_id, ai_autoreply_disabled, ai_reply_count')
+            .eq('id', conversationId)
+            .maybeSingle(),
+      preloadedBotMessages
+        ? Promise.resolve({ data: preloadedBotMessages, error: null })
+        : db
+            .from('messages')
+            .select('id, content_text, created_at')
+            .eq('conversation_id', conversationId)
+            .eq('sender_type', 'bot')
+            .order('created_at', { ascending: false })
+            .limit(10),
+      preloadedMessages
+        ? Promise.resolve(preloadedMessages)
+        : buildConversationContext(db, conversationId),
+      preloadedQuota
+        ? Promise.resolve(preloadedQuota)
+        : checkAccountQuota(db, accountId, 'ai_tokens'),
+      preloadedContact
+        ? Promise.resolve({ data: preloadedContact, error: null })
+        : db
+            .from('contacts')
+            .select('name, phone')
+            .eq('id', contactId)
+            .maybeSingle(),
+      preloadedRateLimitOk === true
+        ? Promise.resolve({ success: true })
+        : checkRateLimit(`ai-autoreply:${accountId}`, RATE_LIMITS.aiAutoReplyAccount),
+      preloadedKnowledge !== undefined && preloadedKnowledge !== null
+        ? Promise.resolve(preloadedKnowledge)
+        : preloadedUserMsg !== null
+          ? retrieveKnowledge(db, accountId, config, preloadedUserMsg)
+          : Promise.resolve(null as string[] | null),
     ])
 
     const conv = convRes.data
@@ -148,19 +232,24 @@ export async function dispatchInboundToAiReply(
     const CYCLE_INACTIVITY_MS = (Number(process.env.AI_CYCLE_INACTIVITY_HOURS) || 24) * 3600 * 1000
     const isNewCycle = Boolean(forceAiReply) || (lastBotTime > 0 && timeSinceLastBot >= CYCLE_INACTIVITY_MS)
 
-    if (isNewCycle && (conv.ai_reply_count > 0 || conv.ai_autoreply_disabled)) {
+    let cycleResetPromise: Promise<unknown> | null = null
+    const existingReplyCount = conv.ai_reply_count ?? 0
+    if (isNewCycle && (existingReplyCount > 0 || conv.ai_autoreply_disabled)) {
       console.info(
         `[ai auto-reply] starting new interaction cycle for conversation ${conversationId} (timeSinceLastBot: ${timeSinceLastBot === Infinity ? 'none' : Math.round(timeSinceLastBot / 1000) + 's'}, force: ${Boolean(forceAiReply)})`,
       )
-      await db
-        .from('conversations')
-        .update({
-          ai_reply_count: 0,
-          ai_autoreply_disabled: false,
-          ai_handoff_summary: null,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', conversationId)
+      // Run cycle reset concurrently with prompt/inference and await before claim_ai_reply_slot
+      cycleResetPromise = Promise.resolve(
+        db
+          .from('conversations')
+          .update({
+            ai_reply_count: 0,
+            ai_autoreply_disabled: false,
+            ai_handoff_summary: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq('id', conversationId),
+      )
 
       conv.ai_reply_count = 0
       conv.ai_autoreply_disabled = false
@@ -171,7 +260,7 @@ export async function dispatchInboundToAiReply(
       return
     }
 
-    if (conv.ai_reply_count >= config.autoReplyMaxPerConversation) {
+    if ((conv.ai_reply_count ?? 0) >= config.autoReplyMaxPerConversation) {
       console.info(
         `[ai auto-reply] skipping: conversation ${conversationId} reached cap (${conv.ai_reply_count}/${config.autoReplyMaxPerConversation}) in active cycle (last bot reply was ${timeSinceLastBot === Infinity ? 'unknown' : Math.round(timeSinceLastBot / 60000) + 'm'} ago)`,
       )
@@ -205,24 +294,36 @@ export async function dispatchInboundToAiReply(
     // If not handed over and not forceAiReply, active conversational automations take priority.
     const effectiveMode = callerMode ?? config.conversationMode ?? 'ai_agent'
     if (effectiveMode === 'automation_first' && !forceAiReply) {
-      const { data: activeQual } = await db
-        .from('ai_lead_qualifications')
-        .select('state')
-        .eq('conversation_id', conversationId)
-        .maybeSingle()
+      const qualRow = preloadedQualification
+        ? preloadedQualification
+        : (
+            await db
+              .from('ai_lead_qualifications')
+              .select('state')
+              .eq('conversation_id', conversationId)
+              .maybeSingle()
+          ).data
       const isAlreadyHandedOver =
-        typeof activeQual?.state === 'string' &&
-        activeQual.state.length > 0 &&
-        activeQual.state !== 'HUMAN_HANDOFF' &&
-        activeQual.state !== 'MEETING_CANCELLED'
+        typeof qualRow?.state === 'string' &&
+        qualRow.state.length > 0 &&
+        qualRow.state !== 'HUMAN_HANDOFF' &&
+        qualRow.state !== 'MEETING_CANCELLED'
 
       if (!isAlreadyHandedOver) {
-        const { data: autoResponders } = await db
-          .from('automations')
-          .select('id, trigger_type, trigger_config')
-          .eq('account_id', accountId)
-          .eq('is_active', true)
-          .in('trigger_type', ['new_message_received', 'keyword_match'])
+        const autoResponders = preloadedAutomations
+          ? preloadedAutomations.filter(
+              (a) =>
+                a.trigger_type === 'new_message_received' ||
+                a.trigger_type === 'keyword_match',
+            )
+          : (
+              await db
+                .from('automations')
+                .select('id, trigger_type, trigger_config')
+                .eq('account_id', accountId)
+                .eq('is_active', true)
+                .in('trigger_type', ['new_message_received', 'keyword_match'])
+            ).data
 
         if (autoResponders && autoResponders.length > 0) {
           const hasCatchAll = autoResponders.some(
@@ -250,46 +351,40 @@ export async function dispatchInboundToAiReply(
       }
     }
 
-    // Account-wide throttle on the shared BYO key
-    const acctLimit = await checkRateLimit(
-      `ai-autoreply:${accountId}`,
-      RATE_LIMITS.aiAutoReplyAccount,
-    )
     if (!acctLimit.success) {
       console.warn(`[ai auto-reply] account ${accountId} hit the per-account rate limit — skipping this inbound.`)
       return
     }
 
-    // Fire typing indicator asynchronously without blocking pre-inference lookups
+    // Fire typing indicator asynchronously only after all eligibility gates pass
     if (inboundMessageId) {
-      void showTypingIndicator(db, accountId, inboundMessageId).catch((err) =>
-        console.warn('[ai auto-reply] typing indicator send failed:', err),
-      )
+      void showTypingIndicator(
+        db,
+        accountId,
+        inboundMessageId,
+        preloadedCredentials ?? undefined,
+      ).catch((err) => console.warn('[ai auto-reply] typing indicator send failed:', err))
     }
 
     const tPreDb = performance.now() - tStart
 
-    // Ground the reply in the account's knowledge base (best-effort)
+    // Ground the reply in the account's knowledge base if not prefetched
     const tKnowledgeStart = performance.now()
-    const knowledge = await retrieveKnowledge(
-      db,
-      accountId,
-      config,
-      latestUserMessage(messages),
-    )
-    const tKnowledge = performance.now() - tKnowledgeStart
+    const knowledge =
+      prefetchedKnowledge !== null
+        ? prefetchedKnowledge
+        : await retrieveKnowledge(db, accountId, config, latestUserMessage(messages))
+    const tKnowledge =
+      prefetchedKnowledge !== null ? 0 : performance.now() - tKnowledgeStart
 
-    const systemPrompt = buildSystemPrompt({
-      userPrompt: config.systemPrompt,
-      mode: 'auto_reply',
-      knowledge,
-    })
-
-    const contactRow = (contactRes?.data as { name?: string | null; phone?: string | null } | null) || null
+    const contactRow = (contactRes?.data as PreloadedContact | null) || null
+    const maxOutputTokens = autoReplyMaxOutputTokens()
 
     let text = ''
     let handoff = false
     let usage: AiUsage | null = null
+    let pendingFlowPersist: Promise<void> | undefined
+    let llmTimings: { promptBuildMs: number; llmMs: number; promptChars: number } | null = null
 
     const tGenStart = performance.now()
     try {
@@ -299,37 +394,53 @@ export async function dispatchInboundToAiReply(
         conversationId,
         contactId,
         messages,
-        config: {
-          ...config,
-          systemPrompt,
-        },
+        config,
         contactName: contactRow?.name || null,
         contactPhone: contactRow?.phone || null,
+        preloadedQualification,
+        knowledge,
+        deferPersist: true,
+        maxTokens: maxOutputTokens,
+        onLlmTiming: (t) => {
+          llmTimings = t
+        },
       })
       text = flowResult.text
       handoff = flowResult.handoff
+      usage = flowResult.usage ?? null
+      pendingFlowPersist = flowResult.pendingPersist
     } catch (flowErr) {
       console.warn(
         '[ai auto-reply] Conversation flow manager error, falling back to standard generation:',
         flowErr,
       )
+      const fallbackPromptStart = performance.now()
+      const systemPrompt = buildSystemPrompt({
+        userPrompt: config.systemPrompt,
+        mode: 'auto_reply',
+        knowledge,
+      })
+      const fallbackPromptMs = performance.now() - fallbackPromptStart
+      const fallbackLlmStart = performance.now()
       const gen = await generateReply({
         config,
         systemPrompt,
         messages,
+        maxTokens: maxOutputTokens,
       })
+      llmTimings = {
+        promptBuildMs: Math.round(fallbackPromptMs),
+        llmMs: Math.round(performance.now() - fallbackLlmStart),
+        promptChars: systemPrompt.length,
+      }
       text = gen.text
       handoff = gen.handoff
       usage = gen.usage
     }
     const tGen = performance.now() - tGenStart
 
-    // Record token spend on the account's BYO key. Fire-and-forget so it
-    // never adds latency to the customer-facing send: `logAiUsage`
-    // swallows its own errors, so the floating promise can't reject.
-    // Logged regardless of handoff — the provider call happened either
-    // way.
-    void logAiUsage(db, {
+    // Record token spend asynchronously and ensure after() drains it cleanly
+    const usageLogPromise = logAiUsage(db, {
       accountId,
       conversationId,
       mode: 'auto_reply',
@@ -337,11 +448,21 @@ export async function dispatchInboundToAiReply(
       model: config.model,
       usage,
     })
+    if (deferredTasks) {
+      deferredTasks.push(usageLogPromise)
+    } else {
+      void usageLogPromise
+    }
 
     if (usage) {
-      void incrementAccountUsage(db, accountId, {
+      const incPromise = incrementAccountUsage(db, accountId, {
         aiTokens: (usage.promptTokens || 0) + (usage.completionTokens || 0),
       })
+      if (deferredTasks) {
+        deferredTasks.push(incPromise)
+      } else {
+        void incPromise
+      }
     }
 
     let senderUserId: string = configOwnerUserId || ''
@@ -356,6 +477,8 @@ export async function dispatchInboundToAiReply(
     }
 
     if (handoff || !text) {
+      if (cycleResetPromise) await cycleResetPromise
+      if (pendingFlowPersist) await pendingFlowPersist
       console.info(`[ai auto-reply] handing off conversation ${conversationId} to human (handoff=${handoff}, emptyText=${!text})`)
       const summary = buildHandoffSummary({
         messages,
@@ -382,6 +505,9 @@ export async function dispatchInboundToAiReply(
             contactId,
             text,
             aiGenerated: true,
+            preloadedContact: contactRow,
+            conversationVerified: Boolean(preloadedConversation),
+            preloadedCredentials: preloadedCredentials ?? undefined,
           })
         } catch (sendErr) {
           console.warn('[ai auto-reply] failed to send handoff message:', sendErr)
@@ -395,6 +521,8 @@ export async function dispatchInboundToAiReply(
       const cleanNew = text.trim().toLowerCase()
       const cleanLast = lastBotMsg.content_text.trim().toLowerCase()
       if (cleanNew.length > 0 && cleanNew === cleanLast) {
+        if (cycleResetPromise) await cycleResetPromise
+        if (pendingFlowPersist) await pendingFlowPersist
         console.warn(
           `[ai auto-reply] skipping: generated reply is identical to previous bot message in conversation ${conversationId}`,
         )
@@ -402,11 +530,11 @@ export async function dispatchInboundToAiReply(
       }
     }
 
-    // Atomically claim a reply slot: the cap check + increment happen in
-    // one UPDATE, so concurrent inbounds can never overshoot the cap. If
-    // another inbound just took the last slot, `claimed` is false and we
-    // skip the send. (We consume a slot slightly before the send lands —
-    // fail-safe: under-reply rather than over-reply.)
+    // Ensure any 24h cycle reset finished before claiming an atomic reply slot
+    if (cycleResetPromise) {
+      await cycleResetPromise
+    }
+
     const { data: claimed, error: claimErr } = await db.rpc(
       'claim_ai_reply_slot',
       {
@@ -415,10 +543,6 @@ export async function dispatchInboundToAiReply(
       },
     )
     if (claimErr) {
-      // A real error here (vs. losing the cap race) is almost always a
-      // deploy issue — e.g. `claim_ai_reply_slot` not EXECUTE-able by the
-      // service role, or the migration not applied. Log it loudly: a
-      // silent return makes "auto-reply never fires" undiagnosable.
       console.error('[ai auto-reply] claim_ai_reply_slot failed:', claimErr)
       return
     }
@@ -429,17 +553,54 @@ export async function dispatchInboundToAiReply(
 
     console.info(`[ai auto-reply] sending generated reply (${text.length} chars) to conversation ${conversationId}`)
     const tOutboundStart = performance.now()
-    await engineSendText({
-      accountId,
-      userId: senderUserId,
-      conversationId,
-      contactId,
-      text,
-      aiGenerated: true,
-    })
+    let whatsappApiMs = 0
+    await Promise.all([
+      engineSendText({
+        accountId,
+        userId: senderUserId,
+        conversationId,
+        contactId,
+        text,
+        aiGenerated: true,
+        preloadedContact: contactRow,
+        conversationVerified: Boolean(preloadedConversation),
+        preloadedCredentials: preloadedCredentials ?? undefined,
+        onMetaAck: (metaMs) => {
+          whatsappApiMs = metaMs
+        },
+      }),
+      pendingFlowPersist ?? Promise.resolve(),
+    ])
     const tOutbound = performance.now() - tOutboundStart
+    const totalDispatchMs = Math.round(performance.now() - tStart)
+    const e2eFromWebhookMs =
+      timingTrace?.webhookArrivalWallMs
+        ? Math.max(0, Date.now() - timingTrace.webhookArrivalWallMs)
+        : totalDispatchMs
+
     console.info(
-      `[ai latency] total: ${Math.round(performance.now() - tStart)}ms (pre_db: ${Math.round(tPreDb)}ms, knowledge: ${Math.round(tKnowledge)}ms, gen: ${Math.round(tGen)}ms, outbound: ${Math.round(tOutbound)}ms) to conversation ${conversationId}`,
+      `[ai latency] total: ${totalDispatchMs}ms (pre_db: ${Math.round(tPreDb)}ms, knowledge: ${Math.round(tKnowledge)}ms, gen: ${Math.round(tGen)}ms, outbound: ${Math.round(tOutbound)}ms) to conversation ${conversationId}`,
+    )
+    console.info(
+      `[whatsapp-ai latency] ${JSON.stringify({
+        accountId,
+        conversationId,
+        configLoadMs: Math.round(configLoadMs),
+        preDbMs: Math.round(tPreDb),
+        knowledgeMs: Math.round(tKnowledge),
+        promptBuildMs: llmTimings?.promptBuildMs ?? 0,
+        promptChars: llmTimings?.promptChars ?? 0,
+        aiRequestMs: llmTimings?.llmMs ?? 0,
+        flowAndAiTotalMs: Math.round(tGen),
+        whatsappApiMs,
+        outboundTotalMs: Math.round(tOutbound),
+        dispatchTotalMs: totalDispatchMs,
+        sigMs: timingTrace?.sigMs ?? null,
+        tenantMs: timingTrace?.tenantMs ?? null,
+        inboundDbMs: timingTrace?.inboundDbMs ?? null,
+        flowsAutomationsMs: timingTrace?.flowsAutomationsMs ?? null,
+        e2eMs: e2eFromWebhookMs,
+      })}`,
     )
   } catch (err) {
     console.error('[ai auto-reply] dispatch failed:', err)
@@ -455,12 +616,11 @@ async function showTypingIndicator(
   db: ReturnType<typeof supabaseAdmin>,
   accountId: string,
   inboundMessageId: string,
+  preloadedCredentials?: MetaCredentials,
 ): Promise<void> {
   try {
-    const { phoneNumberId, accessToken } = await loadAccountMetaCredentials(
-      db,
-      accountId,
-    )
+    const { phoneNumberId, accessToken } =
+      preloadedCredentials ?? (await loadAccountMetaCredentials(db, accountId))
     await sendTypingIndicator({
       phoneNumberId,
       accessToken,

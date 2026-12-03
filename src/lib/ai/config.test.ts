@@ -6,7 +6,7 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
   decrypt: (v: string) => `plain:${v}`,
 }))
 
-import { loadAiConfig, resolveConversationMode } from './config'
+import { loadAiConfig, resolveConversationMode, __resetAiConfigSchemaCacheForTests } from './config'
 import type { AiConfig, AiBusinessProfile, AiConversationFlowConfig, AiMessageTemplates } from './types'
 
 function mockSupabase(responses: {
@@ -185,5 +185,42 @@ describe('resolveConversationMode', () => {
         autoReplyEnabled: true,
       } as unknown as AiConfig),
     ).toBe('ai_agent')
+  })
+})
+
+describe('loadAiConfig schema cache on 42703', () => {
+  it('caches missing extended columns (42703) so subsequent calls skip failing SELECT', async () => {
+    __resetAiConfigSchemaCacheForTests()
+    const selectColumns: string[] = []
+    const db = {
+      from: (table: string) => ({
+        select: (cols: string) => {
+          if (table === 'ai_configs') selectColumns.push(cols)
+          const chain = {
+            eq: () => chain,
+            maybeSingle: async () => {
+              if (table === 'ai_configs' && cols.includes('business_profile')) {
+                return { data: null, error: { code: '42703', message: 'column does not exist' } }
+              }
+              if (table === 'ai_configs') {
+                return { data: BASE_ROW, error: null }
+              }
+              return { data: { metadata: null }, error: null }
+            },
+          }
+          return chain
+        },
+      }),
+    } as unknown as SupabaseClient
+
+    const first = await loadAiConfig(db, 'acct-cache')
+    expect(first).not.toBeNull()
+    expect(selectColumns.filter((c) => c.includes('business_profile'))).toHaveLength(1)
+
+    const second = await loadAiConfig(db, 'acct-cache')
+    expect(second).not.toBeNull()
+    // Second call skips extended columns query completely (still 1 total)
+    expect(selectColumns.filter((c) => c.includes('business_profile'))).toHaveLength(1)
+    __resetAiConfigSchemaCacheForTests()
   })
 })

@@ -86,9 +86,10 @@ export async function getAvailableSlots(
     daysCount?: number;
     limit?: number;
     referenceDate?: Date;
+    settings?: SchedulingSettings;
   } = {},
 ): Promise<TimeSlot[]> {
-  const settings = await loadSchedulingSettings(db, accountId);
+  const settings = options.settings ?? (await loadSchedulingSettings(db, accountId));
   const now = options.referenceDate || new Date();
   const start = options.startDate && options.startDate > now ? options.startDate : now;
   const days = Math.min(options.daysCount || 7, settings.max_advance_days || 14);
@@ -102,28 +103,26 @@ export async function getAvailableSlots(
   queryRangeEnd.setDate(queryRangeEnd.getDate() + days);
   queryRangeEnd.setHours(23, 59, 59, 999);
 
-  // Fetch existing booked meetings in this range
-  let existingMeetings: Array<{ start_time: string; end_time: string }> | null = null;
-  try {
-    const res = await db
-      .from('meetings')
-      .select('start_time, end_time')
-      .eq('account_id', accountId)
-      .in('status', ['scheduled', 'confirmed', 'rescheduled'])
-      .gte('end_time', queryRangeStart.toISOString())
-      .lte('start_time', queryRangeEnd.toISOString());
-    existingMeetings = res.data;
-  } catch {
-    // Graceful fallback if table or chain is not available in test harness
-  }
+  // Fetch existing booked meetings and Google Calendar busy periods in parallel
+  const meetingsPromise = (async () => {
+    try {
+      const res = await db
+        .from('meetings')
+        .select('start_time, end_time')
+        .eq('account_id', accountId)
+        .in('status', ['scheduled', 'confirmed', 'rescheduled'])
+        .gte('end_time', queryRangeStart.toISOString())
+        .lte('start_time', queryRangeEnd.toISOString());
+      return (res.data as Array<{ start_time: string; end_time: string }> | null) ?? null;
+    } catch {
+      return null;
+    }
+  })();
 
-  const bookedRanges = (existingMeetings || []).map((m: { start_time: string; end_time: string }) => ({
-    start: new Date(m.start_time).getTime(),
-    end: new Date(m.end_time).getTime(),
-  }));
-
-  // Fetch Google Calendar busy periods if enabled
-  if (settings.google_calendar_enabled) {
+  const googleBusyPromise = (async () => {
+    if (!settings.google_calendar_enabled) {
+      return { enabled: false as const, busy: [] as Array<{ start: string; end: string }> };
+    }
     let tokenDb = db;
     try {
       const { supabaseAdmin } = await import('@/lib/ai/admin-client');
@@ -137,7 +136,7 @@ export async function getAvailableSlots(
       console.warn(
         `[scheduling] Google Calendar is enabled for account ${accountId} but no valid access token could be obtained.`,
       );
-      return [];
+      return { enabled: true as const, failed: true as const, busy: [] as Array<{ start: string; end: string }> };
     }
 
     const gBusyRes = await queryGoogleBusyPeriods(
@@ -151,15 +150,27 @@ export async function getAvailableSlots(
       console.warn(
         `[scheduling] Google Calendar freeBusy query failed for account ${accountId}: ${gBusyRes.error}`,
       );
-      return [];
+      return { enabled: true as const, failed: true as const, busy: [] as Array<{ start: string; end: string }> };
     }
 
-    for (const b of gBusyRes.busy) {
-      bookedRanges.push({
-        start: new Date(b.start).getTime(),
-        end: new Date(b.end).getTime(),
-      });
-    }
+    return { enabled: true as const, failed: false as const, busy: gBusyRes.busy };
+  })();
+
+  const [existingMeetings, googleRes] = await Promise.all([meetingsPromise, googleBusyPromise]);
+  if (googleRes.enabled && googleRes.failed) {
+    return [];
+  }
+
+  const bookedRanges = (existingMeetings || []).map((m) => ({
+    start: new Date(m.start_time).getTime(),
+    end: new Date(m.end_time).getTime(),
+  }));
+
+  for (const b of googleRes.busy) {
+    bookedRanges.push({
+      start: new Date(b.start).getTime(),
+      end: new Date(b.end).getTime(),
+    });
   }
 
   const allBusy = [...bookedRanges];

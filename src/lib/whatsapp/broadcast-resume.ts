@@ -120,6 +120,7 @@ export interface ResumePlan {
 
 interface RecipientRow {
   id: string;
+  contact_id?: string | null;
   template_params: unknown;
   contact: { phone?: string | null } | { phone?: string | null }[] | null;
 }
@@ -176,7 +177,7 @@ export async function planBroadcastResume(
       error: recError,
     } = await db
       .from('broadcast_recipients')
-      .select('id, template_params, contact:contacts(phone)', { count: 'exact' })
+      .select('id, contact_id, template_params, contact:contacts(phone)', { count: 'exact' })
       .eq('broadcast_id', broadcastId)
       .in('status', statuses)
       // Oldest first, so repeated capped passes chew through the backlog
@@ -257,8 +258,17 @@ export async function planBroadcastResume(
     );
   }
 
+  const contactIdByRecipientRowId: Record<string, string> = {};
+  for (const row of slice) {
+    if (row.contact_id) {
+      contactIdByRecipientRowId[row.id] = row.contact_id;
+    }
+  }
+
   const plan: BroadcastPlan = {
     broadcastId,
+    accountId,
+    userId: config.user_id,
     templateName: broadcast.template_name,
     templateLanguage: resolvedTemplate.language,
     phoneNumberId: config.phone_number_id,
@@ -271,6 +281,7 @@ export async function planBroadcastResume(
         ? row.template_params.filter((p): p is string => typeof p === 'string')
         : [],
     })),
+    contactIdByRecipientRowId,
     rejected: 0,
   };
 

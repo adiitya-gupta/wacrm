@@ -4,6 +4,7 @@ import { sendTemplateMessage } from '@/lib/whatsapp/meta-api'
 import { decrypt } from '@/lib/whatsapp/encryption'
 import type { SendTimeParams } from '@/lib/whatsapp/template-send-builder'
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body'
+import { createBroadcastMessageTracker } from '@/lib/whatsapp/broadcast-messages'
 import {
   sanitizePhoneForMeta,
   isValidE164,
@@ -49,6 +50,9 @@ interface BroadcastResult {
  * shape is what actually fixes that.
  */
 interface NewRecipient {
+  /** Optional CRM contact id — when provided (and verified within accountId),
+   *  skips phone matching when logging the sent message into the Inbox. */
+  contactId?: string
   phone: string
   /** Body variable values, one per {{N}}. Legacy field. */
   params?: string[]
@@ -65,16 +69,9 @@ export async function POST(request: Request) {
   try {
     // Requires the 'agent' role — `canSendMessages` in lib/auth/roles is
     // explicit that running broadcasts is a write operation and that
-    // viewers are read-only.
-    //
-    // This endpoint writes NOTHING to the database: it reads the config
-    // and template, then calls Meta directly. So unlike the rest of the
-    // app there was no RLS policy backstopping a missing role check —
-    // resolving `account_id` straight off the profile (which only needs
-    // 'viewer') was the ONLY gate, and it let a viewer blast a template
-    // to arbitrary phone numbers from the account's WhatsApp number.
-    // Nothing about that is recoverable after the fact, so the check has
-    // to happen here.
+    // viewers are read-only. Both sending via Meta and persisting the
+    // outbound template messages into `conversations` / `messages` require
+    // an active agent session scoped to this account.
     const { supabase, accountId, userId } = await requireRole('agent')
 
     // Per-user and per-account broadcast budget. Note: this limits how often a user
@@ -167,6 +164,16 @@ export async function POST(request: Request) {
     let sentCount = 0
     let failedCount = 0
 
+    const messageTracker = createBroadcastMessageTracker({
+      db: supabase,
+      accountId,
+      userId,
+      templateName: template_name,
+      templateRow,
+    })
+    await messageTracker.preloadContacts(recipients.map((r) => r.contactId))
+    const persistTasks: Promise<boolean>[] = []
+
     for (const recipient of recipients) {
       const sanitized = sanitizePhoneForMeta(recipient.phone)
 
@@ -184,6 +191,7 @@ export async function POST(request: Request) {
       // that differ only in a trunk-prefix 0 still reach recipients.
       const variants = phoneVariants(sanitized)
       let sentMessageId: string | null = null
+      let workingPhone: string | null = null
       let lastError: string | null = null
 
       for (const variant of variants) {
@@ -199,6 +207,7 @@ export async function POST(request: Request) {
             params: recipient.params ?? [],
           })
           sentMessageId = result.messageId
+          workingPhone = variant
           lastError = null
           break
         } catch (error) {
@@ -214,6 +223,16 @@ export async function POST(request: Request) {
       }
 
       if (sentMessageId) {
+        persistTasks.push(
+          messageTracker.recordSentMessage({
+            contactId: recipient.contactId,
+            phone: recipient.phone,
+            workingPhone,
+            whatsappMessageId: sentMessageId,
+            params: recipient.params,
+            messageParams: recipient.messageParams,
+          })
+        )
         results.push({
           phone: recipient.phone,
           status: 'sent',
@@ -232,6 +251,10 @@ export async function POST(request: Request) {
         })
         failedCount++
       }
+    }
+
+    if (persistTasks.length > 0) {
+      await Promise.allSettled(persistTasks)
     }
 
     return NextResponse.json({

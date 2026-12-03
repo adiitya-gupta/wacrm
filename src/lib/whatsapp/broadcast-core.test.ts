@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
   createBroadcast,
+  deliverBroadcast,
   finalizeBroadcastStatus,
   BroadcastError,
 } from './broadcast-core';
@@ -13,6 +14,12 @@ vi.mock('@/lib/whatsapp/encryption', () => ({
 }));
 vi.mock('@/lib/api/v1/contacts', () => ({
   findOrCreateContact: vi.fn(async () => ({ id: 'c1' })),
+}));
+const metaMock = vi.hoisted(() => ({
+  sendTemplateMessage: vi.fn(async () => ({ messageId: 'wamid.core-1' })),
+}));
+vi.mock('@/lib/whatsapp/meta-api', () => ({
+  sendTemplateMessage: metaMock.sendTemplateMessage,
 }));
 
 // These assertions all fire in the pure validation prologue, before
@@ -250,5 +257,113 @@ describe('finalizeBroadcastStatus', () => {
       'b-1',
     );
     expect(writes.update?.status).toBe('sent');
+  });
+});
+
+describe('deliverBroadcast message persistence', () => {
+  it('persists sent broadcast messages into conversations and messages when delivering', async () => {
+    const msgUpserts: Record<string, unknown>[] = [];
+    const recipientUpdates: Record<string, unknown>[] = [];
+
+    const deliverDb = {
+      from(table: string) {
+        if (table === 'contacts') {
+          const chain: Record<string, unknown> = {
+            select: () => chain,
+            eq: () => chain,
+            in: async () => ({ data: [{ id: 'c1' }], error: null }),
+          };
+          return chain;
+        }
+        if (table === 'conversations') {
+          const chain: Record<string, unknown> = {
+            select: () => chain,
+            eq: () => chain,
+            in: async () => ({ data: [{ id: 'conv-1', contact_id: 'c1' }], error: null }),
+            order: () => chain,
+            limit: async () => ({ data: [{ id: 'conv-1' }], error: null }),
+            update: () => {
+              const eqChain: Record<string, unknown> = {
+                eq: () => eqChain,
+                then: (resolve: (r: { error: null }) => unknown) =>
+                  Promise.resolve(resolve({ error: null })),
+              };
+              return eqChain;
+            },
+          };
+          return chain;
+        }
+        if (table === 'messages') {
+          return {
+            upsert: async (row: Record<string, unknown>) => {
+              msgUpserts.push(row);
+              return { error: null };
+            },
+          };
+        }
+        if (table === 'broadcast_recipients') {
+          const chain: Record<string, unknown> = {
+            select: () => chain,
+            eq: () => chain,
+            update: (payload: Record<string, unknown>) => {
+              recipientUpdates.push(payload);
+              return chain;
+            },
+            then: (resolve: (r: { count: number; error: null }) => unknown) =>
+              Promise.resolve(resolve({ count: 0, error: null })),
+          };
+          return chain;
+        }
+        if (table === 'broadcasts') {
+          const chain: Record<string, unknown> = {
+            update: () => chain,
+            eq: () => chain,
+            then: (resolve: (r: { error: null }) => unknown) =>
+              Promise.resolve(resolve({ error: null })),
+          };
+          return chain;
+        }
+        throw new Error(`unexpected table ${table}`);
+      },
+    } as unknown as SupabaseClient;
+
+    await deliverBroadcast(deliverDb, {
+      broadcastId: 'b-1',
+      accountId: 'acc',
+      userId: 'user',
+      templateName: 'promo',
+      templateLanguage: 'en_US',
+      phoneNumberId: 'pn-1',
+      accessToken: 'tok',
+      templateRow: {
+        id: 't-1',
+        user_id: 'user',
+        name: 'promo',
+        language: 'en_US',
+        category: 'Marketing',
+        status: 'APPROVED',
+        body_text: 'Hi {{1}}, welcome!',
+        buttons: [],
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      planned: [{ recipientRowId: 'r-1', phone: '14155550123', params: ['Adi'] }],
+      contactIdByRecipientRowId: { 'r-1': 'c1' },
+      rejected: 0,
+    });
+
+    expect(recipientUpdates[0]).toMatchObject({
+      status: 'sent',
+      whatsapp_message_id: 'wamid.core-1',
+    });
+    expect(msgUpserts).toHaveLength(1);
+    expect(msgUpserts[0]).toMatchObject({
+      conversation_id: 'conv-1',
+      sender_type: 'agent',
+      content_type: 'template',
+      content_text: 'Hi Adi, welcome!',
+      template_name: 'promo',
+      message_id: 'wamid.core-1',
+      status: 'sent',
+    });
   });
 });

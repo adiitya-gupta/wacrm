@@ -26,6 +26,7 @@ import {
   isRecipientNotAllowedError,
 } from '@/lib/whatsapp/phone-utils';
 import { resolveTemplateRow } from '@/lib/whatsapp/template-body';
+import { createBroadcastMessageTracker } from '@/lib/whatsapp/broadcast-messages';
 import type { MessageTemplate } from '@/types';
 import { findOrCreateContact } from '@/lib/api/v1/contacts';
 
@@ -63,12 +64,15 @@ interface PlannedRecipient {
 
 export interface BroadcastPlan {
   broadcastId: string;
+  accountId?: string;
+  userId?: string;
   templateName: string;
   templateLanguage: string;
   phoneNumberId: string;
   accessToken: string;
   templateRow: MessageTemplate | null;
   planned: PlannedRecipient[];
+  contactIdByRecipientRowId?: Record<string, string>;
   /** Phones rejected up front (invalid E.164) — counted as failed. */
   rejected: number;
 }
@@ -226,21 +230,26 @@ export async function createBroadcast(
   // Pair each inserted recipient row back to its phone/params by
   // contact_id — unambiguous now that duplicates are collapsed.
   const byContact = new Map(deduped.map((r) => [r.contactId, r]));
+  const contactIdByRecipientRowId: Record<string, string> = {};
   const planned: PlannedRecipient[] = createdRows.map(
     (row: { recipient_id: string; contact_id: string }) => {
       const r = byContact.get(row.contact_id)!;
+      contactIdByRecipientRowId[row.recipient_id] = row.contact_id;
       return { recipientRowId: row.recipient_id, phone: r.phone, params: r.params };
     }
   );
 
   return {
     broadcastId,
+    accountId,
+    userId: auditUserId,
     templateName,
     templateLanguage: resolvedTemplate.language,
     phoneNumberId: config.phone_number_id,
     accessToken,
     templateRow,
     planned,
+    contactIdByRecipientRowId,
     rejected,
   };
 }
@@ -262,9 +271,40 @@ export async function deliverBroadcast(
   db: SupabaseClient,
   plan: BroadcastPlan
 ): Promise<void> {
+  let accountId = plan.accountId ?? null;
+  let userId = plan.userId ?? null;
+  if (!accountId || !userId) {
+    const { data: bcRow } = await db
+      .from('broadcasts')
+      .select('account_id, user_id')
+      .eq('id', plan.broadcastId)
+      .maybeSingle();
+    accountId = accountId ?? (bcRow as { account_id?: string } | null)?.account_id ?? null;
+    userId = userId ?? (bcRow as { user_id?: string } | null)?.user_id ?? null;
+  }
+
+  const messageTracker =
+    accountId && userId
+      ? createBroadcastMessageTracker({
+          db,
+          accountId,
+          userId,
+          templateName: plan.templateName,
+          templateRow: plan.templateRow,
+        })
+      : null;
+
+  if (messageTracker && plan.contactIdByRecipientRowId) {
+    await messageTracker.preloadContacts(
+      Object.values(plan.contactIdByRecipientRowId)
+    );
+  }
+  const persistTasks: Promise<unknown>[] = [];
+
   for (const recipient of plan.planned) {
     const variants = phoneVariants(recipient.phone);
     let sentMessageId: string | null = null;
+    let workingPhone: string | null = null;
     let lastError: string | null = null;
 
     for (const variant of variants) {
@@ -279,6 +319,7 @@ export async function deliverBroadcast(
           params: recipient.params,
         });
         sentMessageId = result.messageId;
+        workingPhone = variant;
         lastError = null;
         break;
       } catch (error) {
@@ -290,6 +331,17 @@ export async function deliverBroadcast(
     }
 
     if (sentMessageId) {
+      if (messageTracker) {
+        persistTasks.push(
+          messageTracker.recordSentMessage({
+            contactId: plan.contactIdByRecipientRowId?.[recipient.recipientRowId],
+            phone: recipient.phone,
+            workingPhone,
+            whatsappMessageId: sentMessageId,
+            params: recipient.params,
+          })
+        );
+      }
       await db
         .from('broadcast_recipients')
         .update({
@@ -308,6 +360,10 @@ export async function deliverBroadcast(
         })
         .eq('id', recipient.recipientRowId);
     }
+  }
+
+  if (persistTasks.length > 0) {
+    await Promise.allSettled(persistTasks);
   }
 
   await finalizeBroadcastStatus(db, plan.broadcastId);

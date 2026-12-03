@@ -440,6 +440,8 @@ export interface Broadcast {
 
 export interface BroadcastRecipient {
   id: string;
+  /** Tenant isolation key matching parent broadcasts.account_id (migrations 051/055). */
+  account_id?: string | null;
   broadcast_id: string;
   /**
    * Nullable after migration 004 — becomes NULL when the referenced

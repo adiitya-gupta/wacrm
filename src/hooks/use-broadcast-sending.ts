@@ -68,7 +68,116 @@ const SEND_BATCH_SIZE = 10;
 const SEND_BATCH_DELAY_MS = 1000;
 
 /** `broadcast_recipients` inserts are independent of the send rate. */
-const INSERT_BATCH_SIZE = 200;
+export const INSERT_BATCH_SIZE = 200;
+
+export interface RecipientInsertRow {
+  account_id?: string;
+  broadcast_id: string;
+  contact_id: string;
+  status: 'pending';
+  template_params: string[];
+}
+
+/**
+ * Deduplicate resolved contacts by id while preserving order, preventing
+ * duplicate recipient rows within the same campaign batch.
+ */
+export function dedupeContactsForBroadcast(contacts: Contact[]): Contact[] {
+  const seen = new Set<string>();
+  const unique: Contact[] = [];
+  for (const contact of contacts) {
+    if (!contact?.id || seen.has(contact.id)) continue;
+    seen.add(contact.id);
+    unique.push(contact);
+  }
+  return unique;
+}
+
+export function buildRecipientInsertRows(args: {
+  accountId: string;
+  broadcastId: string;
+  contacts: Contact[];
+  paramsByContact: Map<string, string[]>;
+}): RecipientInsertRow[] {
+  const uniqueContacts = dedupeContactsForBroadcast(args.contacts);
+  return uniqueContacts.map((contact) => ({
+    account_id: args.accountId,
+    broadcast_id: args.broadcastId,
+    contact_id: contact.id,
+    status: 'pending' as const,
+    template_params: args.paramsByContact.get(contact.id) ?? [],
+  }));
+}
+
+export function isMissingAccountIdSchemaError(
+  error: { code?: string | null; message?: string | null } | null | undefined,
+): boolean {
+  if (!error) return false;
+  const msg = (error.message ?? '').toLowerCase();
+  if (!msg.includes('account_id')) return false;
+  return (
+    error.code === 'PGRST204' ||
+    error.code === '42703' ||
+    msg.includes('schema cache') ||
+    msg.includes('does not exist') ||
+    msg.includes('could not find')
+  );
+}
+
+function stripAccountId(row: RecipientInsertRow): Omit<RecipientInsertRow, 'account_id'> {
+  return {
+    broadcast_id: row.broadcast_id,
+    contact_id: row.contact_id,
+    status: row.status,
+    template_params: row.template_params,
+  };
+}
+
+/**
+ * Insert campaign recipients in bounded PostgREST batches.
+ * Falls back cleanly without `account_id` if a stale schema cache rejects it,
+ * and marks the parent broadcast `failed` if any batch cannot be persisted.
+ */
+export async function insertRecipientBatches(args: {
+  supabase: ReturnType<typeof createClient>;
+  broadcastId: string;
+  rows: RecipientInsertRow[];
+  batchSize?: number;
+  formatBatchError: (batchNumber: number, errorMessage: string) => string;
+}): Promise<void> {
+  const batchSize = args.batchSize ?? INSERT_BATCH_SIZE;
+  let omitAccountIdFallback = false;
+
+  for (let i = 0; i < args.rows.length; i += batchSize) {
+    const rawBatch = args.rows.slice(i, i + batchSize);
+    const batch = omitAccountIdFallback ? rawBatch.map(stripAccountId) : rawBatch;
+
+    let { error: recipientError } = await args.supabase
+      .from('broadcast_recipients')
+      .insert(batch);
+
+    if (recipientError && !omitAccountIdFallback && isMissingAccountIdSchemaError(recipientError)) {
+      omitAccountIdFallback = true;
+      const retryRes = await args.supabase
+        .from('broadcast_recipients')
+        .insert(rawBatch.map(stripAccountId));
+      recipientError = retryRes.error;
+    }
+
+    if (recipientError) {
+      await args.supabase
+        .from('broadcasts')
+        .update({
+          status: 'failed',
+          failed_count: args.rows.length,
+        })
+        .eq('id', args.broadcastId);
+      throw new Error(
+        args.formatBatchError(Math.floor(i / batchSize) + 1, recipientError.message),
+      );
+    }
+  }
+}
 
 function sleep(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -294,7 +403,9 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
 
       // ── Step 1: Resolve audience contacts ─────────────────────────
       setProgress(5);
-      const contacts = await resolveAudience(payload.audience);
+      const contacts = dedupeContactsForBroadcast(
+        await resolveAudience(payload.audience),
+      );
 
       if (contacts.length === 0) {
         throw new Error(t('noContactsForAudience'));
@@ -359,40 +470,20 @@ export function useBroadcastSending(): UseBroadcastSendingReturn {
           ),
         ]),
       );
-      const recipientRows = contacts.map((contact) => ({
-        account_id: broadcast.account_id,
-        broadcast_id: broadcast.id,
-        contact_id: contact.id,
-        status: 'pending' as const,
-        template_params: paramsByContact.get(contact.id) ?? [],
-      }));
+      const recipientRows = buildRecipientInsertRows({
+        accountId: broadcast.account_id,
+        broadcastId: broadcast.id,
+        contacts,
+        paramsByContact,
+      });
 
-      for (let i = 0; i < recipientRows.length; i += INSERT_BATCH_SIZE) {
-        const batch = recipientRows.slice(i, i + INSERT_BATCH_SIZE);
-        const { error: recipientError } = await supabase
-          .from('broadcast_recipients')
-          .insert(batch);
-        if (recipientError) {
-          // Previous impl logged and marched on — the broadcast then ran
-          // with an incomplete recipient set, so webhook status updates
-          // couldn't find some rows and the aggregate counts drifted.
-          // Flip the broadcast to failed so the user sees the problem
-          // immediately, then throw to abort the send loop.
-          await supabase
-            .from('broadcasts')
-            .update({
-              status: 'failed',
-              failed_count: contacts.length,
-            })
-            .eq('id', broadcast.id);
-          throw new Error(
-            t('insertRecipientBatchFailed', {
-              batch: i / INSERT_BATCH_SIZE + 1,
-              error: recipientError.message,
-            }),
-          );
-        }
-      }
+      await insertRecipientBatches({
+        supabase,
+        broadcastId: broadcast.id,
+        rows: recipientRows,
+        formatBatchError: (batch, error) =>
+          t('insertRecipientBatchFailed', { batch, error }),
+      });
 
       // ── Step 4: Fetch recipients back (joined contact) ────────────
       setProgress(30);

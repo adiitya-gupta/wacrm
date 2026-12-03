@@ -42,6 +42,8 @@ import {
 // give it headroom beyond the platform default (Vercel clamps this to the
 export const dynamic = 'force-dynamic'
 export const maxDuration = 60
+// Co-locate webhook compute in Singapore (sin1) next to Supabase ap-southeast-1.
+export const preferredRegion = 'sin1'
 
 // Lazy-initialized to avoid build-time crash when env vars are missing
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
